@@ -613,7 +613,7 @@ int main() {
       assert(content.left < content.right && content.top < content.bottom && content.left >= rect.left && content.top >= rect.top &&
              content.right <= rect.right && content.bottom <= rect.bottom);
       assert(content.bottom - content.top == 751);
-      const int expected_width = profile->width == 768 ? 736 : 774;
+      const int expected_width = profile->width == 768 ? 736 : 771;
       assert(content.right - content.left == static_cast<unsigned>(expected_width));
       assert(profile->camera_panes[side][0] == expected_width && profile->camera_panes[side][1] == (side == 0 ? 251 : 496));
       native_camera::ViewDimensions desired, original{{{3413, 913}, {3413, 913}, {3413, 913}}};
@@ -657,15 +657,23 @@ int main() {
     assert(shaped.camera_panes[profiles::DoorFeed] == profiles::DoorPane);
   }
   for (const auto* profile : {&profiles::A359, &profiles::A35K}) {
+    assert(profile->width == 1638 && profile->height == 1024 && profile->mips == 5);
+    assert(std::string_view(profile->pfd_labels[0]) == "$DU_INNER_L" && std::string_view(profile->pfd_labels[1]) == "$DU_INNER_R");
+    assert(std::string_view(profile->panel_textures[0]) == "@DU_A350#0/6" &&
+           std::string_view(profile->panel_textures[1]) == "@DU_A350#1/6" && std::string_view(profile->panel_textures[2]).empty() &&
+           std::string_view(profile->door_lower_texture) == "@DU_A350#2/6");
+    assert(profiles::matches_display(*profile, 1638, 1024, 5, 28));
+    assert(!profiles::matches_display(*profile, 1644, 1024, 5, 28));
+    assert(!profiles::matches_display(*profile, 1638, 1024, 1, 27));
     assert(profile->composition.guide_color == profiles::A380.composition.guide_color && profile->composition.square_nose_markers);
     const auto left = profiles::display_rect(*profile, 0), right = profiles::display_rect(*profile, 1);
-    assert(left.left == 0 && left.right == 806 && right.left == 838 && right.right == 1644);
+    assert(left.left == 0 && left.right == 803 && right.left == 835 && right.right == 1638);
     assert(right.left - left.right == 32);
     const auto left_content = profiles::display_content_rect(*profile, 0), right_content = profiles::display_content_rect(*profile, 1);
-    assert(left_content.left == 16 && left_content.right == 790 && right_content.left == 854 && right_content.right == 1628);
+    assert(left_content.left == 16 && left_content.right == 787 && right_content.left == 851 && right_content.right == 1622);
     assert(left_content.top == 12 && right_content.top == 12 && left_content.bottom == 763 && right_content.bottom == 763);
     for (unsigned feed = 0; feed < profiles::taxi_feeds(*profile); ++feed)
-      assert(profile->camera_panes[feed][0] == 774);
+      assert(profile->camera_panes[feed][0] == 771);
     // iniBuilds 1.2.6 variant flight_model.cfg contact_points are feet:
     // NLG forward/up 79.46/-15.6 (-900), 92.045/-15.5 (-1000);
     // left MLG right/up/forward -20.200737/-16.45/-17.63 for both.
@@ -709,8 +717,47 @@ int main() {
     assert(profile->composition.divider_top == 251 && profile->composition.divider_bottom == 263);
     assert(profile->composition.nose_height == 255 && profile->composition.tail_top == 259);
   }
-  assert(!profiles::matches_display(profiles::A359, 1644, 1024, 0, 28));
-  assert(!profiles::matches_display(profiles::A359, 1644, 1024, 1, 0));
+  assert(!profiles::matches_display(profiles::A359, 1638, 1024, 0, 28));
+  assert(!profiles::matches_display(profiles::A359, 1638, 1024, 5, 0));
+  assert(!profiles::matches_display(profiles::A359, 1644, 1024, 5, 28));
+  {
+    // A350 1.2.6 saved display keys and 1644px right-edge areas migrate in
+    // memory to A350 V2 (2.0.0) without rewriting the file on disk.
+    for (const auto* profile : {&profiles::A359, &profiles::A35K}) {
+      Settings seeded;
+      seeded.profile = profile->id;
+      const auto path = settings_path(seeded);
+      std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+      const auto mount0 = profile->mounts[0];
+      assert(WritePrivateProfileStringW(L"nose", L"forward", std::to_wstring(mount0[2] + 0.5).c_str(), path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture0", L"@EFIS#0/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture1", L"@EFIS#1/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture2", L"@CTR", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"area1", L"838,0,1644,763", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"area2", L"11,402,671,875", path.c_str()));
+      assert(WritePrivateProfileStringW(L"door_camera", L"display", L"2", path.c_str()));
+      const auto before_bytes = std::filesystem::file_size(path);
+      const auto before_time = std::filesystem::last_write_time(path);
+      Settings migrated;
+      assert(load_settings(migrated, L"missing", profile->id));
+      assert(std::string_view(migrated.display_override.textures[0]) == "@DU_A350#0/6");
+      assert(std::string_view(migrated.display_override.textures[1]) == "@DU_A350#1/6");
+      assert(std::string_view(migrated.display_override.textures[2]) == "@DU_A350#2/6");
+      assert(migrated.display_override.areas[1].left == 838 && migrated.display_override.areas[1].right == 1638 &&
+             migrated.display_override.areas[1].top == 0 && migrated.display_override.areas[1].bottom == 763);
+      assert(migrated.display_override.areas[2].left == 11 && migrated.display_override.areas[2].top == 402 &&
+             migrated.display_override.areas[2].right == 671 && migrated.display_override.areas[2].bottom == 875);
+      assert(migrated.mounts[0][2] == mount0[2] + 0.5 && migrated.door_side == 2);
+      wchar_t on_disk[64]{};
+      GetPrivateProfileStringW(L"displays", L"texture0", L"", on_disk, 64, path.c_str());
+      assert(std::wcscmp(on_disk, L"@EFIS#0/2") == 0);
+      GetPrivateProfileStringW(L"displays", L"texture2", L"", on_disk, 64, path.c_str());
+      assert(std::wcscmp(on_disk, L"@CTR") == 0);
+      GetPrivateProfileStringW(L"displays", L"area1", L"", on_disk, 64, path.c_str());
+      assert(std::wcscmp(on_disk, L"838,0,1644,763") == 0);
+      assert(std::filesystem::file_size(path) == before_bytes && std::filesystem::last_write_time(path) == before_time);
+    }
+  }
   guide_settings_tests();
   std::puts(
       "PASS aircraft profiles: isolated settings, variant identity, pane dimensions, mirrored display regions, "

@@ -552,6 +552,24 @@ inline bool load_settings(Settings& s,
       if (std::swscanf(text, L"%u,%u,%u,%u%lc", &r[0], &r[1], &r[2], &r[3], &extra) == 4)
         choices.areas[side] = {r[0], r[1], r[2], r[3]};
     }
+    // In-memory migration of saved iniBuilds A350 1.2.6 display keys and
+    // 1644px right-edge areas to A350 V2 (2.0.0) without rewriting disk files.
+    if (profile->id == profiles::A359.id || profile->id == profiles::A35K.id) {
+      for (unsigned side = 0; side < MaxDisplaySides; ++side) {
+        const char* replacement = nullptr;
+        if (std::strcmp(choices.textures[side], "@EFIS#0/2") == 0)
+          replacement = profile->panel_textures[0];
+        else if (std::strcmp(choices.textures[side], "@EFIS#1/2") == 0)
+          replacement = profile->panel_textures[1];
+        else if (std::strcmp(choices.textures[side], "@CTR") == 0)
+          replacement = profile->door_lower_texture;
+        if (replacement && std::strlen(replacement) < profiles::MaxPanelName)
+          std::strcpy(choices.textures[side], replacement);
+        if (!profiles::empty_area(choices.areas[side]) && choices.areas[side].left < profile->width &&
+            choices.areas[side].right > profile->width && choices.areas[side].right <= 1644)
+          choices.areas[side].right = profile->width;
+      }
+    }
     value.display_override = choices;
     if (!valid_settings(value))
       value.display_override = {};

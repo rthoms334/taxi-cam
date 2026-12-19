@@ -35,8 +35,8 @@ int main() {
   require(w == 800 && h == 600, "A texture within the limit keeps its size");
   fit_snapshot(4096, 4096, 1024, w, h);
   require(w == 1024 && h == 1024, "Square textures shrink to the edge limit");
-  fit_snapshot(1644, 1024, 1024, w, h);
-  require(w == 1024 && h == 638, "Wide A350 EFIS surface keeps its aspect");
+  fit_snapshot(1638, 1024, 1024, w, h);
+  require(w == 1024 && h == 640, "Wide A350 V2 DU surface keeps its aspect");
   fit_snapshot(1560, 2340, 1024, w, h);
   require(w == 683 && h == 1024, "Tall A340-300 grid keeps its aspect");
   fit_snapshot(5000, 1, 1024, w, h);

@@ -105,4 +105,64 @@ check(tinyBoxes.length === 1, "only the full gauge fits a block");
 check(tinyBoxes[0].left + tinyBoxes[0].width <= 1620 && tinyBoxes[0].top === CELL,
       "show() steps left past top-left corner of a tiny gauge without a block");
 
+// 7. Oversized gauge clamped to visible panel bounds (iniBuilds A350 V2:
+// panel.cfg pixel_size=1638,1024 while htmlgauge00 declares 0,0,1644,1024).
+const ov0 = marks.placeBlock(0, 0, 1644, 1024, size, [], [], 1638, 1024);
+check(ov0 && ov0.left === 1638 - 36 - CELL && ov0.top === CELL,
+      "oversized gauge first block clamps inside 1638px panel (left=1600, top=2)");
+const ov1 = marks.placeBlock(0, 0, 1644, 1024, size, [ov0], [], 1638, 1024);
+check(ov1 && ov1.left === ov0.left - 36 - CELL && ov1.top === CELL,
+      "oversized gauge stacked block steps left inside panel (left=1562, top=2)");
+
+// 8. Negative-origin and oversized-bottom clamping.
+const neg0 = marks.placeBlock(-20, -10, 120, 80, size, [], [], 90, 60);
+check(neg0 && neg0.left === 90 - 36 - CELL && neg0.top === CELL,
+      "negative-origin gauge clamps to [0, panelW) x [0, panelH)");
+const negNarrow0 = marks.placeBlock(-10, -10, 70, 80, size, [], [], 60, 60);
+check(negNarrow0 && negNarrow0.left === 60 - 36 - CELL && negNarrow0.top === CELL,
+      "clamped narrow gauge first block stays inside visible panel");
+const negNarrow1 = marks.placeBlock(-10, -10, 70, 80, size, [negNarrow0], [], 60, 60);
+check(negNarrow1 && negNarrow1.left === negNarrow0.left && negNarrow1.top === negNarrow0.top + size.height + CELL &&
+      negNarrow1.top + negNarrow1.height <= 60,
+      "clamped narrow gauge stacked block stays inside visible bottom");
+check(marks.placeBlock(-100, 0, 120, 100, size, [], [], 100, 100) === null,
+      "negative-origin gauge with insufficient visible width returns null");
+check(marks.placeBlock(0, 1000, 100, 100, size, [], [], 100, 1024) === null,
+      "oversized-bottom gauge with insufficient visible height returns null");
+check(marks.placeBlock(1638, 0, 200, 100, size, [], [], 1638, 1024) === null,
+      "gauge fully outside panel returns null");
+
+// 9. End-to-end show() on A350 V2 1638x1024 panel with stacked oversized gauges.
+const a350V2Panel = {
+  sName: "VCockpit03",
+  sConfigFile: "SimObjects/Airplanes/A350/attachments/inibuilds/Function_Interior_A350/panel/panel.xml",
+  vLogicalSize: { x: 1638, y: 1024 },
+  vDisplaySize: { x: 1638, y: 1024 },
+  daInstruments: [
+    { iGUId: 0, sParameters: "L", sUrl: "WasmInstrument/WasmInstrument.html?wasm_module=inibuilds-A350.wasm&wasm_gauge=DU_A350", vPosAndSize: { x: 0, y: 0, z: 1644, w: 1024 } },
+    { iGUId: 1, sUrl: "Airliners/inibuilds-A350/ini-crash-report.html", vPosAndSize: { x: 0, y: 0, z: 1644, w: 1024 } },
+  ],
+};
+const v2Boxes = runShow(a350V2Panel);
+check(v2Boxes.length === 2, "A350 V2 stacked oversized gauges both draw");
+check(v2Boxes[0].left === 1600 && v2Boxes[0].top === CELL, "DU_A350 block starts at 1600,2");
+check(v2Boxes[1].left === 1562 && v2Boxes[1].top === CELL, "ini-crash-report block steps left to 1562,2");
+for (const b of v2Boxes) {
+  check(b.left >= 0 && b.top >= 0 && b.left + b.width <= 1638 && b.top + b.height <= 1024,
+        "A350 V2 block stays inside [0, 1638) x [0, 1024)");
+}
+
+// 10. End-to-end show() skips a gauge whose visible clipped area cannot fit a block.
+const clippedOutPanel = {
+  sName: "VCockpit09",
+  sConfigFile: "panel.xml",
+  vLogicalSize: { x: 1638, y: 1024 },
+  vDisplaySize: { x: 1638, y: 1024 },
+  daInstruments: [
+    { iGUId: 0, sUrl: "WasmInstrument/WasmInstrument.html?wasm_gauge=ClippedRight", vPosAndSize: { x: 1620, y: 0, z: 100, w: 100 } },
+    { iGUId: 1, sUrl: "WasmInstrument/WasmInstrument.html?wasm_gauge=ClippedTop", vPosAndSize: { x: 0, y: -80, z: 100, w: 100 } },
+  ],
+};
+check(runShow(clippedOutPanel).length === 0, "show() skips gauges whose clipped visible region is too small");
+
 console.log(`panel-marks-js: ${checks} checks passed`);

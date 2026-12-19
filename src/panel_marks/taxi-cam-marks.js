@@ -109,14 +109,19 @@
     function gaugeCorner(x, y) {
         return { left: x, top: y, width: CELL, height: CELL };
     }
-    // Places a block in the gauge's top-right corner, stepping left (then down)
+    // Places a block in the gauge's top-right corner (clamped to [0, panelW) x
+    // [0, panelH) when panel bounds are provided), stepping left (then down)
     // past any earlier gauge's block and any gauge's top-left corner on the
     // same panel so stacked gauges (e.g. A350 EFIS + A350WXR_EFIS) do not cover
     // each other's marks or any corner pixel other tools sample. Falls back to
     // the top-right corner only when doing so touches no gauge's top-left corner.
-    function placeBlock(x, y, w, h, size, placed, corners) {
-        var minLeft = x + CELL, maxLeft = x + w - size.width - CELL;
-        var minTop = y + CELL, maxTop = y + h - size.height - CELL;
+    function placeBlock(x, y, w, h, size, placed, corners, panelW, panelH) {
+        var leftBound = typeof panelW === "number" ? Math.max(0, x) : x;
+        var topBound = typeof panelH === "number" ? Math.max(0, y) : y;
+        var rightBound = typeof panelW === "number" ? Math.min(x + w, panelW) : x + w;
+        var bottomBound = typeof panelH === "number" ? Math.min(y + h, panelH) : y + h;
+        var minLeft = leftBound + CELL, maxLeft = rightBound - size.width - CELL;
+        var minTop = topBound + CELL, maxTop = bottomBound - size.height - CELL;
         if (maxLeft < minLeft || maxTop < minTop)
             return null;
         var avoid = (placed || []).concat(corners || []);
@@ -258,17 +263,19 @@
         var placed = [];
         gauges.forEach(function (g, index) {
             var x = g.x, y = g.y, w = g.w, h = g.h;
+            var vx = Math.max(0, x), vy = Math.max(0, y);
+            var vw = Math.min(x + w, pw) - vx, vh = Math.min(y + h, ph) - vy;
             var fits = function (info) {
                 var encoded = encodeCells(encodePayload({ kind: 0, cell: CELL, gauge: index & 255, x: x, y: y, width: w, height: h, panelWidth: pw,
                                                           panelHeight: ph, name: name, gaugeName: gaugeName(g.instrument.sUrl || ""), info: info }));
                 var size = blockSize(encoded.rows);
-                return w >= size.width + 2 * CELL && h >= size.height + 2 * CELL ? { encoded: encoded, size: size } : null;
+                return vw >= size.width + 2 * CELL && vh >= size.height + 2 * CELL ? { encoded: encoded, size: size } : null;
             };
             // A small gauge keeps a block without the detail.
             var block = fits((tag + " " + gaugeDetail(g.instrument)).trim()) || fits(tag);
             if (!block)
                 return;
-            var pos = placeBlock(x, y, w, h, block.size, placed, corners);
+            var pos = placeBlock(x, y, w, h, block.size, placed, corners, pw, ph);
             if (!pos)
                 return;
             placed.push(pos);

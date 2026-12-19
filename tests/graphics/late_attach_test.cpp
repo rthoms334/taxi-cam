@@ -273,7 +273,8 @@ void reconnect_discovery_case() {
   r.live_bind.note(list_address(0), second->native, second->id);
   r.backfill_started_ms = r.backfill_inventory_ms = 100;
   win::set_aircraft_profile(profiles::IniA380.id);
-  expect("same-profile reconnect clears prior side assignments", win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{}, true);
+  expect("same-profile reconnect clears prior side assignments",
+         win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{}, true);
   expect("same-profile reconnect retains exact native incarnations",
          r.resources[first->native] == first && r.resources[second->native] == second, true);
   expect("same-profile reconnect starts a fresh activity baseline", first->draws.load() + second->draws.load(), 0);
@@ -303,8 +304,8 @@ void reconnect_discovery_case() {
 }
 
 void a350_named_discovery_case() {
-  // The powered A350's six display-shaped textures (2026 live inventory):
-  // draw activity alone never routes; the EFIS textures their panel marks
+  // The powered A350 V2's six 1638x1024 5-mip UNORM DU panel textures:
+  // draw activity alone never routes; the DU textures their panel marks
   // name do, an explicit correction wins, and a full reset clears them.
   constexpr std::array<std::uint64_t, 6> ids{43, 44, 46, 75, 45, 47};
   auto& r = win::registry();
@@ -317,8 +318,8 @@ void a350_named_discovery_case() {
       items[i]->id = ids[i];
       items[i]->desc.Width = profile->width;
       items[i]->desc.Height = profile->height;
-      items[i]->desc.MipLevels = i < 3 ? 5 : 1;
-      items[i]->desc.Format = i < 3 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+      items[i]->desc.MipLevels = 5;
+      items[i]->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
       items[i]->draws = items[i]->submission_activity = 1000 * (i + 1);
       seed_observed_display(r, items[i]);
     }
@@ -367,6 +368,7 @@ void incomplete_backfill_outlives_admit_budget() {
   r.profile = &profiles::A359;
   for (unsigned i = 0; i < 3; ++i) {
     auto item = display(i);
+    item->id = 100 + i;
     item->desc.Width = profiles::A359.width;
     item->desc.Height = profiles::A359.height;
     item->desc.MipLevels = 5;
@@ -375,25 +377,60 @@ void incomplete_backfill_outlives_admit_budget() {
     win::replace_view(r, 0x50000 + 32 * i, {item, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
   }
   win::maybe_stop_live_backfill(r);
-  expect("five-mip A350 views do not end attachment", r.live_backfill.load(), true);
+  expect("partial three-panel five-mip A350 V2 set does not end attachment", r.live_backfill.load(), true);
   win::service_live_backfill(1000 + win::LiveBackfillAdmitMs * 4, 3);
-  expect("five-mip A350 auxiliaries do not end attachment", r.live_backfill.load(), true);
+  expect("partial five-mip A350 V2 views do not end attachment after admit budget", r.live_backfill.load(), true);
 
   for (unsigned i = 3; i < 6; ++i) {
     auto item = display(i);
+    item->id = 100 + i;
     item->desc.Width = profiles::A359.width;
     item->desc.Height = profiles::A359.height;
     item->desc.MipLevels = 1;
     item->desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    seed_observed_display(r, item);
+    expect("one-mip typeless A350 texture is not a display item", win::display_item(r, *item), false);
+  }
+  expect("one-mip typeless A350 textures are not admitted", win::live_display_resources(r), 3);
+  win::maybe_stop_live_backfill(r);
+  expect("one-mip typeless A350 textures cannot finish backfill", r.live_backfill.load(), true);
+
+  for (unsigned i = 3; i < 6; ++i) {
+    auto item = display(i);
+    item->id = 200 + i;
+    item->desc.Width = profiles::A359.width;
+    item->desc.Height = profiles::A359.height;
+    item->desc.MipLevels = 5;
+    item->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     seed_observed_display(r, item);
   }
   r.backfill_inventory_ms = 0;
   r.backfill_full_window = true;
   constexpr std::uint64_t Ready = 20000;
   win::service_live_backfill(Ready, 6);
-  expect("complete A350 typeless group keeps the association window", r.live_backfill.load(), true);
+  expect("complete A350 V2 five-mip UNORM group keeps the association window", r.live_backfill.load(), true);
   win::service_live_backfill(Ready + win::LiveBackfillAssociateMs, 6);
-  expect("complete A350 group ends at the association deadline", r.live_backfill.load(), false);
+  expect("complete A350 V2 group ends at the association deadline", r.live_backfill.load(), false);
+
+  // If unused DUs stay idle on late attach, resolving the active named displays
+  // still closes backfill once every live display has its RTV.
+  clear_fixture(r);
+  r.profile = &profiles::A359;
+  r.live_backfill = true;
+  r.backfill_full_window = false;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto item = display(i);
+    item->id = 300 + i;
+    item->desc.Width = profiles::A359.width;
+    item->desc.Height = profiles::A359.height;
+    item->desc.MipLevels = 5;
+    item->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    seed_observed_display(r, item);
+    win::replace_view(r, 0x51000 + 32 * i, {item, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
+  }
+  win::set_named_targets({300, 301, 0});
+  win::maybe_stop_live_backfill(r);
+  expect("resolved named A350 V2 displays complete backfill without all six DUs", r.live_backfill.load(), false);
   clear_fixture(r);
 }
 
@@ -500,8 +537,8 @@ void recovered_output_encoding_case() {
   seed_observed_display(r, item);
   win::View recovered{item, DXGI_FORMAT_UNKNOWN, 0, 0};
   recovered.recovered = true;
-  expect("typeless recovered encoding defaults to UNORM without typed proof",
-         static_cast<unsigned>(win::output_format(recovered)), static_cast<unsigned>(DXGI_FORMAT_R8G8B8A8_UNORM));
+  expect("typeless recovered encoding defaults to UNORM without typed proof", static_cast<unsigned>(win::output_format(recovered)),
+         static_cast<unsigned>(DXGI_FORMAT_R8G8B8A8_UNORM));
   // Account a live application sRGB RTV the same way OM bind does.
   win::replace_view(r, 0x70000, {item, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0, 0x70000});
   expect("sRGB application RTV is remembered on the typeless resource", item->typed_rtv_refs[1], 1);
