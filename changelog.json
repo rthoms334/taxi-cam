@@ -1,6 +1,14 @@
 {
   "releases": [
     {
+      "version": "1.4.3",
+      "date": "2026-12-19",
+      "fixes": [
+        "Updated the iniBuilds A350-900 and A350-1000 profiles for the A350 V2 displays, including the door camera on the upper centre display. Saved display picks from A350 1.2.6 carry over automatically without losing your camera positions or areas (earlier A350 1.2.6 installations are no longer supported).",
+        "Cockpit displays whose gauges extend past the edge of their panel are now recognised reliably: Taxi Cam keeps each display's code inside the panel's bounds instead of letting it clip off the edge."
+      ]
+    },
+    {
       "version": "1.4.2",
       "date": "2026-11-26",
       "fixes": [

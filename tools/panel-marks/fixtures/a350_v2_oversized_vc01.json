@@ -1,0 +1,2 @@
+{"sName":"VCockpit01","sConfigFile":"SimObjects/Airplanes/A350/attachments/inibuilds/Function_Interior_A350/panel/panel.xml","vLogicalSize":{"x":1638,"y":1024},"vDisplaySize":{"x":1638,"y":1024},"daAttributes":[{"name":"quality","value":"high"}],"daInstruments":[
+{"iGUId":0,"sParameters":"DU_INNER_L","sUrl":"WasmInstrument/WasmInstrument.html?wasm_module=inibuilds-A350.wasm&wasm_gauge=DU_A350","vPosAndSize":{"x":0,"y":0,"z":1644,"w":1024}}]}

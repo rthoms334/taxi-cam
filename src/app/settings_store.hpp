@@ -555,19 +555,29 @@ inline bool load_settings(Settings& s,
     // In-memory migration of saved iniBuilds A350 1.2.6 display keys and
     // 1644px right-edge areas to A350 V2 (2.0.0) without rewriting disk files.
     if (profile->id == profiles::A359.id || profile->id == profiles::A35K.id) {
-      for (unsigned side = 0; side < MaxDisplaySides; ++side) {
-        const char* replacement = nullptr;
-        if (std::strcmp(choices.textures[side], "@EFIS#0/2") == 0)
-          replacement = profile->panel_textures[0];
-        else if (std::strcmp(choices.textures[side], "@EFIS#1/2") == 0)
-          replacement = profile->panel_textures[1];
-        else if (std::strcmp(choices.textures[side], "@CTR") == 0)
-          replacement = profile->door_lower_texture;
-        if (replacement && std::strlen(replacement) < profiles::MaxPanelName)
-          std::strcpy(choices.textures[side], replacement);
-        if (!profiles::empty_area(choices.areas[side]) && choices.areas[side].left < profile->width &&
-            choices.areas[side].right > profile->width && choices.areas[side].right <= 1644)
-          choices.areas[side].right = profile->width;
+      if (const auto* base = profiles::base_profile(profile->id)) {
+        const unsigned min_width = std::max(64u, base->camera_padding.left + base->camera_padding.right + 1u);
+        for (unsigned side = 0; side < MaxDisplaySides; ++side) {
+          const char* replacement = nullptr;
+          if (std::strcmp(choices.textures[side], "@EFIS#0/2") == 0)
+            replacement = base->panel_textures[0];
+          else if (std::strcmp(choices.textures[side], "@EFIS#1/2") == 0)
+            replacement = base->panel_textures[1];
+          else if (std::strcmp(choices.textures[side], "@CTR") == 0)
+            replacement = base->door_lower_texture;
+          if (replacement && std::strlen(replacement) < profiles::MaxPanelName)
+            std::strcpy(choices.textures[side], replacement);
+          auto& area = choices.areas[side];
+          if (!profiles::empty_area(area) && area.left < base->width && area.right > base->width && area.right <= 1644) {
+            const unsigned original_width = area.right - area.left;
+            if (base->width - area.left >= min_width) {
+              area.right = base->width;
+            } else if (original_width >= min_width && base->width >= min_width) {
+              area.right = base->width;
+              area.left = base->width - min_width;
+            }
+          }
+        }
       }
     }
     value.display_override = choices;

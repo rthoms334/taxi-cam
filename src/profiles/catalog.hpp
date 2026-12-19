@@ -264,7 +264,10 @@ inline constexpr AircraftProfile A380 = [] {
   p.partial_repaint = {true, true, true};
   return p;
 }();
-// Display dimensions and Lvars: iniBuilds A350 V2 (2.0.0) panel/behaviour XML.
+// Display dimensions (1638 x 1024, 5-mip UNORM) and @DU_A350 panel keys come
+// from iniBuilds A350 V2 (2.0.0) panel.cfg (and live V2 bridge.log texture
+// shapes), not yet verified live in MSFS; TAXI/ECAM Lvars match both 1.2.6 and
+// V2 2.0.0 A350_Interior.behavior.xml.
 // The accepted -900 calibration transfers to the -1000 with its physical
 // longitudinal offsets, retaining the same height, pitch and lens. Composition
 // defaults reflect the user's saved per-aircraft calibrations from 2026-09-15.
@@ -274,18 +277,21 @@ inline constexpr AircraftProfile A380 = [] {
 // rate sweep, parked A350-900 under Man FG target 30. Above the manager
 // ceiling, so only that ceiling caps the useful rate on this aircraft.
 inline constexpr unsigned A350PfdRefreshHz = 80;
-// The door camera's display: $DU_CENTER_UPPER (1638 x 1024, 5 mips, UNORM like
-// the other DU units in A350 V2 2.0.0). Its left half holds the engine display,
-// the system page and the TAT/SAT/GW strip; its right half the ECAM messages.
-// The area is Robert's live one inside the system page (2026-11-05; the page
-// between the dividers at y 266 and 927 is x 0–803, y 268–925).
+// The door camera's display in A350 V2 (2.0.0): $DU_CENTER_UPPER (1638 x 1024,
+// 5 mips, UNORM, @DU_A350#2/6). On A350 1.2.6 $SD (1644 x 1024), the left half
+// held the engine display, the system page and the TAT/SAT/GW strip, and the
+// right half the ECAM messages. The area below is Robert's live A350 1.2.6 $SD
+// area inside the system page (2026-11-05; the page between the dividers at
+// y 266 and 927 was x 0–806, y 268–925). Carried forward to V2
+// $DU_CENTER_UPPER and not yet verified live on V2.
 inline constexpr DisplayRect A350DoorArea{11, 402, 671, 875};
-// Door: Robert's live A350-900 door camera (2026-11-02, unchanged 2026-11-05)
-// on that area, behind the cockpit door looking aft and down. The -1000's
-// moves forward with its nose camera (3.81 m); not checked live. The ECAM
-// control panel's VIDEO key selects page 16 of INI_ECAM_ACTIVE_PAGE, as on the
-// iniBuilds A380 (A350_Interior.behavior.xml; INI_ECAM_VIDEO is 1 only while
-// held; bound live 2026-11-05).
+// Door: Robert's live A350-900 1.2.6 door camera (2026-11-02, unchanged
+// 2026-11-05) on that area, behind the cockpit door looking aft and down. The
+// -1000's moves forward with its nose camera (3.81 m); not checked live. The
+// ECAM control panel's VIDEO key selects page 16 of INI_ECAM_ACTIVE_PAGE, as on
+// the iniBuilds A380 (observed live on A350 1.2.6, 2026-11-05; Lvar confirmed
+// present in V2 2.0.0 A350_Interior.behavior.xml; INI_ECAM_VIDEO is 1 only
+// while held).
 inline constexpr std::array<double, 6> A350DoorMount{-0.4, 2.8, 24, -57, 179.88, 1.2};
 inline constexpr std::array<double, 6> A35KDoorMount{-0.4, 2.8, 27.81, -57, 179.88, 1.2};
 inline constexpr AircraftProfile A359 = [] {
@@ -308,7 +314,8 @@ inline constexpr AircraftProfile A359 = [] {
                     {28, 29, 87, 91, 27, 90},
                     {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds"}};
   p.pfd_refresh_hz = A350PfdRefreshHz;
-  // A350 V2 (2.0.0) panel.cfg: VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
+  // A350 V2 (2.0.0) panel.cfg package values (not yet verified live):
+  // VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
   p.panel_textures = {"@DU_A350#0/6", "@DU_A350#1/6", ""};
   p.door_lower_texture = "@DU_A350#2/6";
   p.door_lower_area = A350DoorArea;
@@ -336,7 +343,8 @@ inline constexpr AircraftProfile A35K = [] {
                     {28, 29, 87, 91, 27, 90},
                     {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds"}};
   p.pfd_refresh_hz = A350PfdRefreshHz;
-  // A350 V2 (2.0.0) panel.cfg: VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
+  // A350 V2 (2.0.0) panel.cfg package values (not yet verified live):
+  // VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
   p.panel_textures = {"@DU_A350#0/6", "@DU_A350#1/6", ""};
   p.door_lower_texture = "@DU_A350#2/6";
   p.door_lower_area = A350DoorArea;

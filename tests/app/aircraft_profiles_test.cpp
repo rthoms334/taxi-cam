@@ -757,6 +757,68 @@ int main() {
       assert(std::wcscmp(on_disk, L"838,0,1644,763") == 0);
       assert(std::filesystem::file_size(path) == before_bytes && std::filesystem::last_write_time(path) == before_time);
     }
+    // Crossed legacy A350 1.2.6 keys must keep resolving against the base
+    // profile even while a published override swaps panel_textures[0]/[1].
+    {
+      Settings seeded;
+      seeded.profile = profiles::A359.id;
+      const auto path = settings_path(seeded);
+      assert(WritePrivateProfileStringW(L"displays", L"texture0", L"@EFIS#1/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture1", L"@EFIS#0/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture2", L"@CTR", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"area1", L"838,0,1644,763", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"area2", L"11,402,671,875", path.c_str()));
+      assert(WritePrivateProfileStringW(L"door_camera", L"display", L"2", path.c_str()));
+      Settings first;
+      assert(load_settings(first, L"missing", profiles::A359.id));
+      assert(std::string_view(first.display_override.textures[0]) == "@DU_A350#1/6");
+      assert(std::string_view(first.display_override.textures[1]) == "@DU_A350#0/6");
+      assert(std::string_view(first.display_override.textures[2]) == "@DU_A350#2/6");
+      struct OverrideGuard {
+        const profiles::OverrideProfile* prev_published{};
+        const profiles::AircraftProfile* prev_override{};
+        OverrideGuard() {
+          std::lock_guard lock(profiles::discovered_detail::publish_mutex);
+          prev_published = profiles::discovered_detail::override_published;
+          prev_override = profiles::override_profile.load(std::memory_order_relaxed);
+        }
+        ~OverrideGuard() {
+          std::lock_guard lock(profiles::discovered_detail::publish_mutex);
+          profiles::discovered_detail::override_published = prev_published;
+          profiles::override_profile.store(prev_override, std::memory_order_release);
+        }
+      } guard;
+      assert(profiles::publish_override(profiles::base_profile(profiles::A359.id), first.display_override, first.door_side));
+      Settings second;
+      assert(load_settings(second, L"missing", profiles::A359.id));
+      assert(std::string_view(second.display_override.textures[0]) == "@DU_A350#1/6");
+      assert(std::string_view(second.display_override.textures[1]) == "@DU_A350#0/6");
+      assert(std::string_view(second.display_override.textures[2]) == "@DU_A350#2/6");
+    }
+    // Narrow valid 1.2.6 right-edge area (width 64) shifts left to preserve
+    // min_width inside 1638px without wiping display_override or door_side.
+    {
+      Settings seeded;
+      seeded.profile = profiles::A359.id;
+      const auto path = settings_path(seeded);
+      assert(WritePrivateProfileStringW(L"displays", L"texture0", L"@EFIS#0/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture1", L"@EFIS#1/2", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"texture2", L"@CTR", path.c_str()));
+      assert(WritePrivateProfileStringW(L"displays", L"area1", L"1580,0,1644,763", path.c_str()));
+      assert(WritePrivateProfileStringW(L"door_camera", L"display", L"2", path.c_str()));
+      Settings clamped;
+      assert(load_settings(clamped, L"missing", profiles::A359.id));
+      assert(clamped.display_override.areas[1].left == 1574 && clamped.display_override.areas[1].top == 0 &&
+             clamped.display_override.areas[1].right == 1638 && clamped.display_override.areas[1].bottom == 763);
+      assert(std::string_view(clamped.display_override.textures[2]) == "@DU_A350#2/6" && clamped.door_side == 2);
+      // Already-invalid narrow area (width 44) is not widened and still fails
+      // override validation.
+      assert(WritePrivateProfileStringW(L"displays", L"area1", L"1600,0,1644,763", path.c_str()));
+      Settings rejected;
+      assert(load_settings(rejected, L"missing", profiles::A359.id));
+      assert(profiles::empty_area(rejected.display_override.areas[1]) && rejected.display_override.textures[2][0] == '\0' &&
+             rejected.door_side == DoorSideNone);
+    }
   }
   guide_settings_tests();
   std::puts(
