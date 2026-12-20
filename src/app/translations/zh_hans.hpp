@@ -419,6 +419,7 @@ inline constexpr Translation SimplifiedChineseTranslations[]{
     {L"The native bridge refused startup.", L"原生桥接拒绝启动。"},
     {L"The profile's own displays are back.", L"已恢复此机型配置自带的显示屏。"},
     {L"The saved image could not be opened.", L"无法打开已保存的图像。"},
+    {L"The selected profile does not match the loaded aircraft.", L"所选配置文件与已加载的飞机不匹配。"},
     {L"The snapshot could not be copied or saved. See bridge.log.", L"无法复制或保存快照。请查看 bridge.log。"},
     {L"The texture was destroyed or the flight reset before the copy finished.", L"复制完成前，纹理已被销毁或航班已重置。"},
     {L"The white rectangle is where the door camera is drawn on its display. Drag a handle to resize it or inside it to move it; it "

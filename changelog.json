@@ -10,7 +10,8 @@
         }
       ],
       "fixes": [
-        "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area."
+        "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area.",
+        "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable."
       ]
     },
     {
