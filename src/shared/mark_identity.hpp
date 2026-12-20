@@ -169,22 +169,51 @@ class ReplacementWatch {
 // Per-side hold for a previously routed display texture that was just
 // destroyed: avoids flashing the missing-displays message while another
 // display stays live and the replacement is still being read. Unrelated
-// texture losses never arm a side, and an unfound side stays unheld.
+// texture losses never arm a side, and an unfound side stays unheld. When a
+// show has to wait out ReplacementWatch::GapMs, the hold stays active until
+// shown(now) extends it by HoldMs, capped at GapMs + HoldMs from arming.
 class LostDisplayHold {
  public:
-  void lost_side(unsigned side, std::uint64_t now) noexcept {
-    if (side < until_.size())
-      until_[side] = now + ReplacementWatch::HoldMs;
+  void lost_side(unsigned side, std::uint64_t now, bool marks_up = false) noexcept {
+    if (side >= until_.size())
+      return;
+    if (!active(side, now))
+      armed_at_[side] = now;
+    until_[side] = now + ReplacementWatch::HoldMs;
+    owed_[side] = !marks_up;
+  }
+  void shown(std::uint64_t now) noexcept {
+    for (unsigned side = 0; side < until_.size(); ++side) {
+      if (!owed_[side])
+        continue;
+      owed_[side] = false;
+      const auto cap = armed_at_[side] + ReplacementWatch::GapMs + ReplacementWatch::HoldMs;
+      until_[side] = std::min(cap, std::max(until_[side], now + ReplacementWatch::HoldMs));
+    }
   }
   void routed(unsigned side) noexcept {
-    if (side < until_.size())
-      until_[side] = 0;
+    if (side >= until_.size())
+      return;
+    armed_at_[side] = 0;
+    until_[side] = 0;
+    owed_[side] = false;
   }
-  bool active(unsigned side, std::uint64_t now) const noexcept { return side < until_.size() && until_[side] && now < until_[side]; }
-  void reset() noexcept { until_ = {}; }
+  bool active(unsigned side, std::uint64_t now) const noexcept {
+    if (side >= until_.size() || !until_[side])
+      return false;
+    if (now >= armed_at_[side] + ReplacementWatch::GapMs + ReplacementWatch::HoldMs)
+      return false;
+    return owed_[side] || now < until_[side];
+  }
+  void reset() noexcept {
+    armed_at_ = {};
+    until_ = {};
+    owed_ = {};
+  }
 
  private:
-  std::array<std::uint64_t, MaxDisplaySides> until_{};
+  std::array<std::uint64_t, MaxDisplaySides> armed_at_{}, until_{};
+  std::array<bool, MaxDisplaySides> owed_{};
 };
 
 // The pages a replacement's show is for: the panels of the read textures

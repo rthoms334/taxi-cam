@@ -927,7 +927,7 @@ DWORD run_impl() {
     bool session_read = false;
     mark_identity::ReplacementWatch replacements;
     mark_identity::LostDisplayHold lost_sides;
-    std::array<std::uint64_t, MaxDisplaySides> last_targets{};
+    std::array<std::uint64_t, MaxDisplaySides> last_targets{}, lost_id{};
     // The panels those replacements belong to: only their pages are asked.
     mark_identity::ReplacementTargets targets;
     std::uint64_t shown_mask{};       // While shown_again: the panels asked, 0 for every page.
@@ -1203,6 +1203,7 @@ DWORD run_impl() {
         mark_scan.targets.reset();
         mark_scan.lost_sides.reset();
         mark_scan.last_targets = {};
+        mark_scan.lost_id = {};
         mark_scan.shown_mask = 0;
         mark_scan.verdict.reset();
         // The last flight's pictures without marks do not count for this one:
@@ -1276,6 +1277,7 @@ DWORD run_impl() {
         const auto records = win::display_resource_records();
         unsigned lost = 0;
         const bool replaced = mark_scan.refreshed_epoch == epoch;
+        std::array<bool, MaxDisplaySides> sides_lost{};
         std::erase_if(mark_scan.entries, [&](const MarkScan::Entry& entry) {
           const bool gone = std::none_of(records.begin(), records.end(), [&](const auto& record) { return record.id == entry.id; });
           lost += gone && entry.read;
@@ -1283,7 +1285,8 @@ DWORD run_impl() {
             mark_scan.targets.lost(entry.panel);
             for (unsigned side = 0; side < MaxDisplaySides; ++side)
               if (mark_scan.last_targets[side] && entry.id == mark_scan.last_targets[side]) {
-                mark_scan.lost_sides.lost_side(side, now);
+                sides_lost[side] = true;
+                mark_scan.lost_id[side] = entry.id;
                 mark_scan.last_targets[side] = 0;
               }
           }
@@ -1293,8 +1296,12 @@ DWORD run_impl() {
         // last flight, while the scan was not allowed: nothing replaces them.
         // Marks up for other panels only do not serve this loss.
         if (lost && replaced) {
+          const bool marks_up = mark_scan.shown_again && mark_scan.targets.covered_by(mark_scan.shown_mask);
           mark_scan.lost += lost;
-          mark_scan.replacements.lost(now, mark_scan.shown_again && mark_scan.targets.covered_by(mark_scan.shown_mask));
+          mark_scan.replacements.lost(now, marks_up);
+          for (unsigned side = 0; side < MaxDisplaySides; ++side)
+            if (sides_lost[side])
+              mark_scan.lost_sides.lost_side(side, now, marks_up);
         }
         mark_scan.refreshed_epoch = epoch;
         for (const auto& record : records) {
@@ -1341,6 +1348,7 @@ DWORD run_impl() {
         mark_scan.shown_ms = now;
         mark_scan.shown_mask = panels;
         mark_scan.replacements.shown(now);
+        mark_scan.lost_sides.shown(now);
         mark_scan.lost = 0;
         native_camera::signal_panel_marks_show(panels);
         // Asked of some panels only: the other unread textures' pages show
@@ -1618,8 +1626,12 @@ DWORD run_impl() {
         settings.profile == applied_profile) {
       const auto& o = settings.display_override;
       const auto* chosen = profiles::publish_override(profiles::base_profile(settings.profile), o, settings.door_side);
-      if (chosen)
+      if (chosen) {
         win::set_aircraft_profile(settings.profile);
+        mark_scan.last_targets = {};
+        mark_scan.lost_id = {};
+        mark_scan.lost_sides.reset();
+      }
       char detail[384];
       std::snprintf(detail, sizeof(detail),
                     "Display choices: %s profile=%u panels=%s,%s,%s areas=%u,%u,%u,%u/%u,%u,%u,%u/%u,%u,%u,%u door=%u",
@@ -1845,6 +1857,7 @@ DWORD run_impl() {
       auto_policy.reset();  // Another aircraft has its own camera cost.
       if (applied_profile != pending_profile) {
         mark_scan.last_targets = {};
+        mark_scan.lost_id = {};
         mark_scan.lost_sides.reset();
       }
       applied_profile = pending_profile;
@@ -1936,8 +1949,9 @@ DWORD run_impl() {
       failed = false;
     const auto targets = win::target_ids();
     for (unsigned side = 0; side < targets.size() && side < MaxDisplaySides; ++side)
-      if (targets[side]) {
+      if (targets[side] && targets[side] != mark_scan.lost_id[side]) {
         mark_scan.last_targets[side] = targets[side];
+        mark_scan.lost_id[side] = 0;
         mark_scan.lost_sides.routed(side);
       }
     unsigned assigned = 0;

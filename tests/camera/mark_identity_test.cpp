@@ -311,6 +311,7 @@ int main() {
   LostDisplayHold sides;
   require(!sides.active(0, 1000) && !sides.active(1, 1000) && !sides.active(2, 1000), "no side held initially");
   sides.lost_side(1, 10000);
+  sides.shown(10000);
   require(sides.active(1, 10000) && sides.active(1, 10000 + hold - 1), "lost routed side held for HoldMs");
   require(!sides.active(0, 10000) && !sides.active(2, 10000), "other unfound sides are never suppressed");
   require(!sides.active(1, 10000 + hold), "hold expires after HoldMs");
@@ -323,6 +324,18 @@ int main() {
   require(sides.active(2, 30000) && !sides.active(MaxDisplaySides, 30000), "bounds checked");
   sides.reset();
   require(!sides.active(2, 30000), "reset() clears every side");
+  // Wait out ReplacementWatch::GapMs while a show is owed, extend on shown(),
+  // and hard-cap at GapMs + HoldMs from arming so it can never stick forever.
+  sides.lost_side(1, 10000, false);
+  require(sides.active(1, 10000 + hold), "owed loss stays held past HoldMs during GapMs wait");
+  require(sides.active(1, 10000 + gap - 1), "still held just before GapMs elapses");
+  sides.shown(10000 + gap);
+  require(sides.active(1, 10000 + gap + hold - 1), "extended by HoldMs after delayed show");
+  require(!sides.active(1, 10000 + gap + hold), "expires at GapMs + HoldMs after delayed show");
+  sides.lost_side(0, 50000, false);
+  require(!sides.active(0, 50000 + gap + hold), "never-shown owed loss hard-caps at GapMs + HoldMs");
+  sides.lost_side(2, 80000, true);
+  require(!sides.active(2, 80000 + hold), "loss with marks already up expires after HoldMs without shown()");
 
   std::printf("mark-identity: %u checks passed\n", checks);
   return 0;
