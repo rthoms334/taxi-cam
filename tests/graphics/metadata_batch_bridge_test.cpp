@@ -534,8 +534,7 @@ void known_list_and_idle_checks() {
   target->id = 61;
   target->display_shape = true;
   constexpr D3D12_CPU_DESCRIPTOR_HANDLE handle{0x6120};
-  r.remember_rtv(handle.ptr);  // As replace_view does before storing a tracked view.
-  r.rtvs[handle.ptr] = {target, DXGI_FORMAT_R8G8B8A8_UNORM, 0, handle.ptr};
+  win::replace_view(r, handle.ptr, {target, DXGI_FORMAT_R8G8B8A8_UNORM, 0, handle.ptr});
   TargetsHook::invoke(forward_targets, native, 1, &handle, FALSE, nullptr);
   require(target_forwards == 1 && item->count == 1 && item->targets[0].resource == target && !item->snapshot_rtvs,
           "Idle OM state must retain real target binding for discovery without creating descriptor snapshots");
@@ -550,21 +549,20 @@ void known_list_and_idle_checks() {
   scene->native = reinterpret_cast<ID3D12Resource*>(0x6200);
   scene->id = 62;
   constexpr D3D12_CPU_DESCRIPTOR_HANDLE scene_handle{0x6220};
-  r.remember_rtv(scene_handle.ptr);
-  r.rtvs[scene_handle.ptr] = {scene, DXGI_FORMAT_R8G8B8A8_UNORM, 0, scene_handle.ptr};
+  win::replace_view(r, scene_handle.ptr, {scene, DXGI_FORMAT_R8G8B8A8_UNORM, 0, scene_handle.ptr});
   TargetsHook::invoke(forward_targets, native, 1, &scene_handle, FALSE, nullptr);
   win::after_draw(nullptr, native, item->id, true);
   require(scene->draws == 0 && target->draws == 1, "Draws to a non-display target must not count PFD activity");
-  r.rtvs.erase(scene_handle.ptr);
   TargetsHook::invoke(forward_targets, native, 1, &handle, FALSE, nullptr);
   ClearHook::invoke(inner_clear, native, nullptr);
   win::after_draw(nullptr, native, item->id, true);
   require(item->count == 0 && target->draws == 1, "Idle ClearState must end target activity without retaining stale RTV bindings");
   {
-    // An idle recording binding only handles the RTV filter has never seen
-    // must not touch the registry lock: hold it on another thread and require
-    // the binding to complete without a contended wait. A tracked handle must
-    // still take the locked lookup and report the expired wait.
+    // While another thread holds the global registry lock, untracked handles,
+    // idle tracked handles (even display_shape), and observed non-display
+    // handles must all resolve via rtv_filter / rtv_index without contending.
+    // An observed display_shape handle must still take the locked lookup and
+    // report the expired wait.
     const auto contention = [&] { return r.contention[static_cast<unsigned>(win::ContentionSite::registry_recording)].load(); };
     constexpr D3D12_CPU_DESCRIPTOR_HANDLE untracked{0x7770};
     require(!r.may_track_rtv(untracked.ptr), "Fixture handle unexpectedly shares the tracked handle's filter bit");
@@ -581,16 +579,32 @@ void known_list_and_idle_checks() {
     TargetsHook::invoke(forward_targets, native, 1, &untracked, FALSE, nullptr);
     const bool skipped = contention() == before && item->count == 1 && !item->targets[0].resource;
     TargetsHook::invoke(forward_targets, native, 1, &handle, FALSE, nullptr);
-    const bool locked = contention() == before + 1 && item->count == 0;
+    const bool idle_tracked = contention() == before && item->count == 1 && item->targets[0].resource == target;
+    ClearHook::invoke(inner_clear, native, nullptr);
+    const auto saved_reg_epoch = r.observation_epoch.load(std::memory_order_acquire);
+    const auto saved_item_epoch = item->observation_epoch.load(std::memory_order_acquire);
+    const auto active_epoch = (saved_reg_epoch | 1u);
+    r.observation_epoch.store(active_epoch, std::memory_order_release);
+    item->observation_epoch.store(active_epoch, std::memory_order_release);
+    TargetsHook::invoke(forward_targets, native, 1, &scene_handle, FALSE, nullptr);
+    const bool observed_scene = contention() == before && item->count == 1 && item->targets[0].resource == scene;
+    ClearHook::invoke(inner_clear, native, nullptr);
+    TargetsHook::invoke(forward_targets, native, 1, &handle, FALSE, nullptr);
+    const bool observed_display_locked = contention() == before + 1 && item->count == 0;
+    item->observation_epoch.store(saved_item_epoch, std::memory_order_release);
+    r.observation_epoch.store(saved_reg_epoch, std::memory_order_release);
     release = true;
     holder.join();
     require(skipped, "Idle binding of untracked RTV handles waited on the registry lock");
-    require(locked, "A tracked RTV handle bypassed the registry lookup");
+    require(idle_tracked, "Idle binding of a tracked RTV handle did not resolve lock-free via rtv_index");
+    require(observed_scene, "Observed binding of a non-display RTV handle waited on the registry lock");
+    require(observed_display_locked, "An observed display_shape RTV handle bypassed the registry lookup");
     TargetsHook::invoke(forward_targets, native, 1, &handle, FALSE, nullptr);
     require(item->count == 1 && item->targets[0].resource == target, "Tracked idle binding was lost after the filter check");
     ClearHook::invoke(inner_clear, native, nullptr);
   }
-  r.rtvs.erase(handle.ptr);
+  win::replace_view(r, scene_handle.ptr, {});
+  win::replace_view(r, handle.ptr, {});
   D3D12_RESOURCE_BARRIER barrier{};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   barrier.Transition = {target->native, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
@@ -1231,8 +1245,7 @@ void unbound_clear_suffix_checks() {
   win::View view;
   view.resource = resource;
   view.rtv = handle;
-  r.remember_rtv(handle);
-  r.rtvs[handle] = view;
+  win::replace_view(r, handle, view);
   r.selected_native[0].store(resource->native);
   r.selected_mask.store(1);
   const Proof::Key key{reinterpret_cast<std::uint64_t>(resource->native), resource->id};
@@ -1262,7 +1275,7 @@ void unbound_clear_suffix_checks() {
   list->submission_proof.close(preserve_generation, true);
   require(!list->submission_proof.suffix_candidate(key, preserve_generation),
           "A preserving render pass invented a suffix for the selected display");
-  r.rtvs.erase(handle);
+  win::replace_view(r, handle, {});
   r.lists.erase(list->native);
   r.selected_mask.store(old_mask);
   r.selected_native[0].store(old_native);

@@ -102,31 +102,42 @@ struct View {
 };
 void clear_live_bind(ID3D12GraphicsCommandList* native) noexcept;
 struct List : Metadata {
+  // Hot scalars written on Reset/ClearState/Targets stay grouped before large subobjects.
   ID3D12GraphicsCommandList* native{};
   std::atomic<std::uint64_t> recording{1};
   std::atomic<std::uint64_t> observation_epoch{};
-  PfdGraphicsState graphics;
-  std::array<View, 8> targets{};
-  std::array<View, MaxDisplaySides> pending_pfds{};
-  std::array<bool, MaxDisplaySides> pending_rt{};
+  std::atomic<std::uint64_t> closed_recording{};
   // Sides this recording stamped itself (Close or RT exit). A shadow is never
   // saved after such a list in the same Execute: the camera is under it.
   std::atomic<unsigned> stamped_sides{};
-  QueryScope queries;
-  PfdCopyProof copy_proof;
-  PfdSubmissionProof submission_proof;
-  std::atomic<std::uint64_t> closed_recording{};
-  std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> raw_rtvs{};
-  D3D12_CPU_DESCRIPTOR_HANDLE raw_dsv{};
+  std::uint32_t manager_slot = SceneCaptureManager::NoListSlot;
+  UINT count{};
   UINT raw_rtv_count{};
+  DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
+  bool depth_known = true;
+  bool ready = false;
+  bool closing = false;
+  bool pfd_dirty = false, pfd_transition = false;
+  bool has_tracked_target = false;
+  bool targets_dirty = false;
+  bool pending_pfds_dirty = false;
   bool raw_om_known = false, raw_has_dsv = false;
+  std::array<bool, MaxDisplaySides> pending_rt{};
   ID3D12DescriptorHeap* snapshot_rtvs{};
   ID3D12DescriptorHeap* snapshot_dsvs{};
   // Camera weather: target 0 of the latest bind when it is a camera output (any
   // barrier forgets it), the value before the current bind, and three
   // bridge-owned RTVs for the redirected cloud merge (cloud_merge.hpp).
-  View cloud_scene{}, cloud_previous{};
   ID3D12DescriptorHeap* cloud_rtvs{};
+  View cloud_scene{}, cloud_previous{};
+  std::array<View, 8> targets{};
+  std::array<View, MaxDisplaySides> pending_pfds{};
+  std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> raw_rtvs{};
+  D3D12_CPU_DESCRIPTOR_HANDLE raw_dsv{};
+  PfdCopyProof copy_proof;
+  QueryScope queries;
+  PfdGraphicsState graphics;
+  PfdSubmissionProof submission_proof;
   ~List() override {
     if (snapshot_rtvs)
       snapshot_rtvs->Release();
@@ -135,15 +146,6 @@ struct List : Metadata {
     if (cloud_rtvs)
       cloud_rtvs->Release();
   }
-  UINT count{};
-  DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
-  bool depth_known = true;
-  bool ready = false;
-  bool closing = false;
-  bool pfd_dirty = false, pfd_transition = false;
-  bool has_tracked_target = false;
-  // Capture-manager slot from the previous Reset; only Reset touches it.
-  std::uint32_t manager_slot = SceneCaptureManager::NoListSlot;
   void retire() noexcept override {
     alive.store(false, std::memory_order_release);
     clear_live_bind(native);
@@ -152,6 +154,40 @@ struct List : Metadata {
     note_retired(Retired::lists);
   }
 };
+inline void clear_targets(List& l) noexcept {
+  if (l.targets_dirty) {
+    for (auto& target : l.targets)
+      target = {};
+    l.targets_dirty = false;
+    l.has_tracked_target = false;
+  }
+  l.count = 0;
+}
+inline void clear_pending_pfds(List& l) noexcept {
+  if (l.pending_pfds_dirty) {
+    for (auto& pending : l.pending_pfds)
+      pending = {};
+    l.pending_pfds_dirty = false;
+  }
+  l.pending_rt = {};
+}
+inline void clear_cloud_views(List& l) noexcept {
+  if (l.cloud_scene.resource)
+    l.cloud_scene = {};
+  if (l.cloud_previous.resource)
+    l.cloud_previous = {};
+}
+inline void clear_raw_om(List& l) noexcept {
+  if (l.raw_rtv_count) {
+    for (UINT i = 0; i < l.raw_rtv_count && i < l.raw_rtvs.size(); ++i)
+      l.raw_rtvs[i] = {};
+    l.raw_rtv_count = 0;
+  }
+  if (l.raw_has_dsv) {
+    l.raw_dsv = {};
+    l.raw_has_dsv = false;
+  }
+}
 class Lifetime final : public IUnknown {
  public:
   explicit Lifetime(std::shared_ptr<Metadata> p) : value_(std::move(p)) {}
@@ -217,6 +253,19 @@ class RegistryIndex {
     const auto it = shard.map.find(key);
     return it != shard.map.end() && it->second->alive.load(std::memory_order_acquire) ? it->second : nullptr;
   }
+  template <class F>
+  bool inspect(Key key, F&& fn) const noexcept {
+    auto& shard = shard_for(key);
+    SharedSrw shared{&shard.lock};
+    const BoundedLock bounded(shared, wait_budget::recording_us, nullptr, hook_timing::index_lock);
+    if (!bounded)
+      return false;
+    const auto it = shard.map.find(key);
+    if (it == shard.map.end() || !it->second->alive.load(std::memory_order_acquire))
+      return false;
+    fn(*it->second);
+    return true;
+  }
   // Registry lock held.
   void assign(Key key, const std::shared_ptr<Item>& item) {
     auto& shard = shard_for(key);
@@ -255,6 +304,79 @@ class RegistryIndex {
     return shards_[(hash >> 60) & 15];
   }
   mutable std::array<Shard, 16> shards_;
+};
+// Read-mostly sharded mirror of Registry::rtvs for simulator-thread lookups.
+// Every writer holds Registry::mutex and updates a shard under its exclusive
+// SRW lock. On allocation failure during assign(), incomplete_ forces readers
+// to fall back to Registry::mutex until clear() rebuilds the mirror.
+class RtvIndex {
+ public:
+  enum class Lookup : std::uint8_t { miss, hit, contended };
+  Lookup find(SIZE_T handle, View& out) const noexcept {
+    if (incomplete_.load(std::memory_order_acquire))
+      return Lookup::contended;
+    auto& shard = shard_for(handle);
+    SharedSrw shared{&shard.lock};
+    const BoundedLock bounded(shared, wait_budget::recording_us, nullptr, hook_timing::index_lock);
+    if (!bounded)
+      return Lookup::contended;
+    const auto it = shard.map.find(handle);
+    if (it == shard.map.end())
+      return Lookup::miss;
+    out = it->second;
+    return Lookup::hit;
+  }
+  void assign(SIZE_T handle, const View& view) noexcept {
+    auto& shard = shard_for(handle);
+    AcquireSRWLockExclusive(&shard.lock);
+    try {
+      shard.map[handle] = view;
+    } catch (...) {
+      shard.map.erase(handle);
+      incomplete_.store(true, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&shard.lock);
+  }
+  void erase(SIZE_T handle) noexcept {
+    auto& shard = shard_for(handle);
+    AcquireSRWLockExclusive(&shard.lock);
+    shard.map.erase(handle);
+    ReleaseSRWLockExclusive(&shard.lock);
+  }
+  void clear() noexcept {
+    for (auto& shard : shards_) {
+      AcquireSRWLockExclusive(&shard.lock);
+      shard.map.clear();
+      ReleaseSRWLockExclusive(&shard.lock);
+    }
+    incomplete_.store(false, std::memory_order_release);
+  }
+  void erase_recovered() noexcept {
+    for (auto& shard : shards_) {
+      AcquireSRWLockExclusive(&shard.lock);
+      std::erase_if(shard.map, [](const auto& entry) { return entry.second.recovered; });
+      ReleaseSRWLockExclusive(&shard.lock);
+    }
+  }
+  void erase_retired() noexcept {
+    for (auto& shard : shards_) {
+      AcquireSRWLockExclusive(&shard.lock);
+      std::erase_if(shard.map, [](const auto& entry) { return !entry.second.resource || !entry.second.resource->alive; });
+      ReleaseSRWLockExclusive(&shard.lock);
+    }
+  }
+
+ private:
+  struct alignas(64) Shard {
+    mutable SRWLOCK lock = SRWLOCK_INIT;
+    std::unordered_map<SIZE_T, View> map;
+  };
+  Shard& shard_for(SIZE_T handle) const noexcept {
+    const auto hash = (static_cast<std::uint64_t>(handle) >> 3) * 0x9e3779b97f4a7c15ull;
+    return shards_[(hash >> 60) & 15];
+  }
+  mutable std::array<Shard, 16> shards_;
+  std::atomic<bool> incomplete_{false};
 };
 struct Registry {
   std::recursive_mutex mutex;
@@ -338,6 +460,7 @@ struct Registry {
   RegistryIndex<ID3D12GraphicsCommandList*, List> list_index;
   RegistryIndex<ID3D12Resource*, Resource> resource_index;
   std::unordered_map<SIZE_T, View> rtvs;
+  RtvIndex rtv_index;
   std::unordered_map<SIZE_T, DXGI_FORMAT> dsvs;
   TaxiButtonRoutes routes;
   const profiles::AircraftProfile* profile = &profiles::A380;
@@ -350,6 +473,10 @@ struct Registry {
   std::array<std::atomic<ID3D12Resource*>, MaxDisplaySides> selected_native{};
   std::array<std::atomic<std::uint64_t>, MaxDisplaySides> selected_ids{};
   std::atomic<unsigned> selected_mask{};
+  // True when a quiet Execute (no display slots used in the batch) must still
+  // enter plan_display_submission under r.mutex (snapshot, shadow transition or
+  // restore, or an uncovered selected display).
+  alignas(64) std::atomic<bool> planner_needs_quiet_batches{true};
   std::atomic<std::uint64_t> queue_patch_generation{1};
   std::array<std::uint64_t, MaxDisplaySides> queue_patch_targets{};
   unsigned queue_patch_camera{}, queue_patch_calibration{}, queue_patch_waiting{}, queue_patch_door{};
@@ -648,25 +775,40 @@ struct Registry {
     return (display_filter[b1 / 64].load(std::memory_order_acquire) & (1ull << (b1 % 64))) != 0 &&
            (display_filter[b2 / 64].load(std::memory_order_acquire) & (1ull << (b2 % 64))) != 0;
   }
-  // The same for RTV handles: a bit is set before any view is stored under its
-  // handle in rtvs and never cleared, so a miss proves the handle maps nothing.
-  std::array<std::atomic<std::uint64_t>, 256> rtv_filter{};
-  static unsigned rtv_filter_bit(SIZE_T handle) noexcept {
+  // The same for RTV handles: two independent SplitMix64 bits are set before
+  // any view is stored under its handle in rtvs and never cleared, so a miss
+  // proves the handle maps nothing.
+  static constexpr unsigned RtvFilterWords = 512;
+  static constexpr unsigned RtvFilterBits = RtvFilterWords * 64;
+  std::array<std::atomic<std::uint64_t>, RtvFilterWords> rtv_filter{};
+  static std::pair<unsigned, unsigned> rtv_filter_bits(SIZE_T handle) noexcept {
     auto x = static_cast<std::uint64_t>(handle);
-    x ^= x >> 29;
+    x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ull;
-    x ^= x >> 32;
-    return static_cast<unsigned>(x) & (256 * 64 - 1);
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    constexpr unsigned mask = RtvFilterBits - 1;
+    return {static_cast<unsigned>(x) & mask, static_cast<unsigned>(x >> 15) & mask};
   }
   void remember_rtv(SIZE_T handle) noexcept {
-    const auto bit = rtv_filter_bit(handle);
-    rtv_filter[bit / 64].fetch_or(1ull << (bit % 64), std::memory_order_release);
+    const auto [b1, b2] = rtv_filter_bits(handle);
+    const auto w1 = b1 / 64, w2 = b2 / 64;
+    const auto m1 = 1ull << (b1 % 64), m2 = 1ull << (b2 % 64);
+    if (w1 == w2) {
+      rtv_filter[w1].fetch_or(m1 | m2, std::memory_order_release);
+    } else {
+      rtv_filter[w1].fetch_or(m1, std::memory_order_release);
+      rtv_filter[w2].fetch_or(m2, std::memory_order_release);
+    }
   }
   bool may_track_rtv(SIZE_T handle) const noexcept {
-    const auto bit = rtv_filter_bit(handle);
-    return (rtv_filter[bit / 64].load(std::memory_order_acquire) & (1ull << (bit % 64))) != 0;
+    const auto [b1, b2] = rtv_filter_bits(handle);
+    return (rtv_filter[b1 / 64].load(std::memory_order_acquire) & (1ull << (b1 % 64))) != 0 &&
+           (rtv_filter[b2 / 64].load(std::memory_order_acquire) & (1ull << (b2 % 64))) != 0;
   }
 };
+void refresh_planner_fast_state(Registry& r) noexcept;
 // Hooks call this several times per command, millions of times a second
 // across the simulator's threads (2026-10-04 CPU trace: ~9 ms/s of self time
 // as an out-of-line guarded static). The inline path is one acquire load.
@@ -816,9 +958,12 @@ void replace_view(Registry& r, SIZE_T handle, const View& supplied) {
   if (view.resource && (old != r.rtvs.end() || r.rtvs.size() < 65536)) {
     r.remember_rtv(handle);
     r.rtvs[handle] = view;
+    r.rtv_index.assign(handle, view);
     account_view(view, true);
-  } else if (old != r.rtvs.end())
+  } else if (old != r.rtvs.end()) {
     r.rtvs.erase(old);
+    r.rtv_index.erase(handle);
+  }
 }
 void clear_views(Registry& r) noexcept {
   for (const auto& [handle, view] : r.rtvs) {
@@ -826,6 +971,7 @@ void clear_views(Registry& r) noexcept {
     account_view(view, false);
   }
   r.rtvs.clear();
+  r.rtv_index.clear();
 }
 void refresh_selected(Registry& r) {
   for (unsigned side = 0; side < MaxDisplaySides; ++side) {
@@ -858,6 +1004,7 @@ void refresh_selected(Registry& r) {
     r.queue_patch_profile = r.profile;
     r.queue_patch_generation.fetch_add(1, std::memory_order_release);
   }
+  refresh_planner_fast_state(r);
 }
 bool maybe_selected(ID3D12Resource* native) noexcept {
   auto& r = registry();
@@ -929,8 +1076,10 @@ void observe_safely(F&& action) noexcept {
     r.selected_mask.store(0, std::memory_order_release);
     error("native_observation_allocation_failed");
     const RegistryLock lock(r, wait_budget::close_us, ContentionSite::registry_recording);
-    if (lock)
+    if (lock) {
       r.active_mask = r.calibration_mask = 0;
+      refresh_planner_fast_state(r);
+    }
   }
 }
 // Aircraft discovery: tracks every panel texture like a display so the panel
@@ -1258,6 +1407,7 @@ bool bind_live_rtv(Registry& r, List& l, SIZE_T handle) {
   replace_view(r, handle, view);
   l.targets[0] = view;
   l.targets[0].rtv = handle;
+  l.targets_dirty = true;
   l.has_tracked_target = view.resource != nullptr;
   maybe_stop_live_backfill(r);
   return r.routes.matches(found->second->id, r.active_mask | r.calibration_mask);
@@ -1473,6 +1623,18 @@ struct KnownListCache {
       }
     remember(item);
   }
+  bool refresh_raw(List* item) noexcept {
+    if (!item)
+      return false;
+    for (unsigned n = 0, i = last; n < entries.size(); ++n, i = (i + 1) % entries.size())
+      if (auto& entry = entries[i]; entry.native == item->native && entry.raw == item && !entry.item.expired()) {
+        entry.id = item->id;
+        entry.recording = item->recording.load(std::memory_order_acquire);
+        last = i;
+        return true;
+      }
+    return false;
+  }
 };
 thread_local KnownListCache known_lists;
 // Lists whose lookup expired on this recording thread. Whatever the hook would
@@ -1519,12 +1681,9 @@ void invalidate_contended_recording(List& list) noexcept {
   list.copy_proof.invalidate();
   list.submission_proof.invalidate(PfdSubmissionProof::Refusal::contended);
   list.pfd_dirty = false;
-  list.pending_pfds = {};
-  list.pending_rt = {};
+  clear_pending_pfds(list);
   list.raw_om_known = false;
-  list.targets = {};
-  list.count = 0;
-  list.has_tracked_target = false;
+  clear_targets(list);
   list.depth_known = false;
   boundary::invalidate_recording(list.native, list.id);
 }
@@ -2242,7 +2401,7 @@ void invalidate(void*, ID3D12GraphicsCommandList* native, std::uint64_t id, std:
     if (reasons == boundary::InvalidationPassBegin)
       flush_pfd(*list, id);
     else
-      list->pending_pfds = {};
+      clear_pending_pfds(*list);
     list->pending_rt = {};
     list->pfd_dirty = false;
   }
@@ -2274,7 +2433,7 @@ void invalidate(void*, ID3D12GraphicsCommandList* native, std::uint64_t id, std:
     else
       ++registry().pass_no_targets;
   }
-  runtime::manager().invalidate_source_recording(native, id, true, reasons);
+  runtime::manager().invalidate_source_recording(native, id, true, reasons, list->manager_slot);
 }
 // The global observed-draw count is diagnostic. Each recording thread adds its
 // draws in batches so the counter's cache line is not shared on every draw.
@@ -2387,6 +2546,34 @@ DXGI_FORMAT shadow_format(const std::shared_ptr<Resource>& target) noexcept {
   encoding.resource = target;
   encoding.recovered = true;
   return output_format(encoding);
+}
+// Registry lock held. Maintains the atomic fast-path gate telling
+// plan_display_submission whether a batch with zero display slots must still
+// enter r.mutex.
+void refresh_planner_fast_state(Registry& r) noexcept {
+  using Mode = Registry::ShadowMode;
+  bool needs = r.snapshot.buffer != nullptr;
+  for (unsigned side = 0; !needs && side < MaxDisplaySides; ++side) {
+    const auto& shadow = r.shadows[side];
+    const auto& target = r.selected_resources[side];
+    const bool side_active =
+        ((r.active_mask | r.calibration_mask) & (1u << side)) != 0 && target && target->alive && display_item(r, *target);
+    const bool side_camera =
+        r.ready && ((r.active_mask & ~r.calibration_mask) & (1u << side)) != 0 && target && target->alive && display_item(r, *target);
+    if (shadow.mode == Mode::queue || shadow.mode == Mode::restoring)
+      needs = true;
+    else if ((shadow.mode == Mode::off) == side_camera)
+      needs = true;
+    else if (shadow.mode == Mode::direct && !shadow.fallback && shadow.buffer != nullptr)
+      needs = true;
+    else if (shadow.mode == Mode::direct && side_camera &&
+             (shadow.target != target || !same_rect(shadow_area(r, side, *target), shadow.area)))
+      needs = true;
+    else if (side_active &&
+             target->content_serial.load(std::memory_order_acquire) != target->covered_serial.load(std::memory_order_acquire))
+      needs = true;
+  }
+  r.planner_needs_quiet_batches.store(needs, std::memory_order_release);
 }
 // The worker's buffer holds this area of this display's format.
 bool shadow_fits(const Registry::DisplayShadow& shadow, const D3D12_RECT& area, DXGI_FORMAT format) noexcept {
@@ -2550,6 +2737,7 @@ Registry::ShadowMode update_shadow(Registry& r, unsigned side, std::uint64_t now
       }
       break;
   }
+  refresh_planner_fast_state(r);
   return shadow.mode;
 }
 // Registry lock held. Close-time and RT-exit stamps land inside the
@@ -2600,6 +2788,7 @@ void stage_pfd(List& item, std::uint64_t id) noexcept {
       if (r.routes.targets[side] != view.resource->id || !((r.active_mask | r.calibration_mask) & (1u << side)))
         continue;
       list->pending_pfds[side] = view;
+      list->pending_pfds_dirty = true;
       list->pending_rt[side] = !list->pfd_transition && list->raw_om_known && list->snapshot_rtvs;
       if (view.recovered && list->copy_proof.mode({reinterpret_cast<std::uint64_t>(view.resource->native), view.resource->id}) ==
                                 PfdCopyProof::Mode::unknown) {
@@ -2916,9 +3105,7 @@ void pass_ended(void*, ID3D12GraphicsCommandList* native, std::uint64_t id) noex
     item->submission_proof.end_pass();
     flush_pfd(*item, id);
     item->pfd_dirty = false;
-    item->targets = {};
-    item->count = 0;
-    item->has_tracked_target = false;
+    clear_targets(*item);
     item->depth_known = false;
     item->raw_om_known = false;
     item->pending_rt = {};
@@ -3054,8 +3241,10 @@ void apply_settlement(Registry& r, const PfdSubmissionProof::Settlement& row) no
     return;
   found->second->settled_state.store(row.restorable ? static_cast<UINT>(row.after) : Resource::kSettledStateUnknown,
                                      std::memory_order_release);
-  if (row.wrote)
+  if (row.wrote) {
     found->second->content_serial.fetch_add(1, std::memory_order_release);
+    refresh_planner_fast_state(r);
+  }
 }
 // Registry lock held. Every lock holder that reads or writes settled_state
 // replays the Closes that could not record theirs first.
@@ -3102,6 +3291,29 @@ void plan_display_submission(void*,
     return;
   }
   const auto generation = r.queue_patch_generation.load(std::memory_order_acquire);
+  if (!r.planner_needs_quiet_batches.load(std::memory_order_acquire) && r.deferred_settlements.idle()) {
+    const auto session_floor = r.session_recording_floor.load(std::memory_order_acquire);
+    bool quiet = true;
+    for (UINT i = 0; i < count && quiet; ++i) {
+      bool ok = false;
+      r.list_index.inspect(static_cast<ID3D12GraphicsCommandList*>(lists[i]), [&](const List& item) noexcept {
+        if (item.observation_epoch.load(std::memory_order_acquire) < session_floor)
+          return;
+        const auto recording = item.closed_recording.load(std::memory_order_acquire);
+        if (!recording || recording != item.recording.load(std::memory_order_acquire))
+          return;
+        if (!item.submission_proof.complete(recording) || item.submission_proof.used_slots() != 0)
+          return;
+        ok = true;
+      });
+      quiet = ok;
+    }
+    if (quiet && generation == r.queue_patch_generation.load(std::memory_order_acquire) &&
+        !r.planner_needs_quiet_batches.load(std::memory_order_acquire) && r.deferred_settlements.idle()) {
+      outcome(DisplaySubmissionOutcome::no_display_exit);
+      return;
+    }
+  }
   runtime::QueuePatchSnapshot patches;
   runtime::try_snapshot_queue_patches(r.key, generation, patches);
   const BoundedLock lock(r.mutex, wait_budget::submit_us, nullptr, hook_timing::registry_lock);
@@ -3153,6 +3365,10 @@ void plan_display_submission(void*,
   std::array<ShadowMode, MaxDisplaySides> modes{};
   for (unsigned side = 0; side < MaxDisplaySides; ++side)
     modes[side] = update_shadow(r, side, now);
+  struct FastStateRefresh {
+    Registry& r;
+    ~FastStateRefresh() { refresh_planner_fast_state(r); }
+  } refresh_fast_state{r};
   const auto no_position = count * 2;
   const auto site = [](std::size_t list, bool before) noexcept { return static_cast<UINT>(list * 2 + (before ? 0u : 1u)); };
   std::array<UINT, MaxDisplaySides> positions{};
@@ -3943,8 +4159,7 @@ HRESULT STDMETHODCALLTYPE close(ID3D12GraphicsCommandList* native) noexcept {
         // Success or failure, no second Close may append another stamp. The
         // capture manager retains submission/reexecution leases independently.
         item->pfd_dirty = false;
-        item->pending_pfds = {};
-        item->pending_rt = {};
+        clear_pending_pfds(*item);
         item->ready = false;
         item->graphics.invalidate("native_recording_closed");
       }
@@ -3969,8 +4184,15 @@ HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* native, ID3D12Command
   const hook_timing::Scope timing(hook_timing::reset);
   const OwnedWork guard;
   const auto observation_epoch = registry().observation_epoch.load(std::memory_order_acquire);
-  std::shared_ptr<List> item;
-  observe_safely([&] { item = ensure_list(native); });
+  std::shared_ptr<List> admitted;
+  List* item = nullptr;
+  observe_safely([&] {
+    item = find_list_raw(native);
+    if (!item && !lookup_contended) {
+      admitted = ensure_list(native);
+      item = admitted.get();
+    }
+  });
   if (item)
     item->closed_recording.store(0, std::memory_order_release);
   const auto hr = hook_timing::forward(list_reset.forward<F>(), native, allocator, pso);
@@ -3978,18 +4200,11 @@ HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* native, ID3D12Command
     return hr;
   {
     item->pfd_dirty = false;
-    item->pending_pfds = {};
-    item->pending_rt = {};
+    clear_pending_pfds(*item);
     item->stamped_sides.store(0, std::memory_order_relaxed);
-    item->cloud_scene = {};
-    item->cloud_previous = {};
-    item->raw_rtvs = {};
-    item->raw_dsv = {};
-    item->raw_rtv_count = 0;
-    item->raw_has_dsv = false;
-    item->targets = {};
-    item->count = 0;
-    item->has_tracked_target = false;
+    clear_cloud_views(*item);
+    clear_raw_om(*item);
+    clear_targets(*item);
     item->depth = DXGI_FORMAT_UNKNOWN;
     item->depth_known = true;
     item->ready = hr == S_OK && item->recording < UINT64_MAX;
@@ -4023,7 +4238,13 @@ HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* native, ID3D12Command
 #ifdef TAXI_METADATA_BATCH_VALIDATION
     if (!bypass_known_list_cache)
 #endif
-      known_lists.refresh(item);
+    {
+      if (admitted)
+        known_lists.refresh(admitted);
+      else if (!known_lists.refresh_raw(item))
+        if (auto owned = find_list(native))
+          known_lists.refresh(owned);
+    }
     if (registry().live_backfill.load(std::memory_order_relaxed))
       registry().live_bind.clear(native);
     boundary::successful_reset(native, item->id);
@@ -4047,18 +4268,13 @@ struct ClearState {
     // deferred stamp must not reuse the pre-clear bindings at the next target
     // switch, nor restore the old pipeline over the caller's supplied PSO.
     l.pfd_dirty = false;
-    l.pending_pfds = {};
-    l.pending_rt = {};
-    l.cloud_scene = {};
-    l.raw_rtvs = {};
-    l.raw_dsv = {};
-    l.raw_rtv_count = 0;
-    l.raw_has_dsv = false;
+    clear_pending_pfds(l);
+    if (l.cloud_scene.resource)
+      l.cloud_scene = {};
+    clear_raw_om(l);
     l.raw_om_known = l.ready;
     l.pfd_transition = false;
-    l.targets = {};
-    l.count = 0;
-    l.has_tracked_target = false;
+    clear_targets(l);
     l.depth = DXGI_FORMAT_UNKNOWN;
     l.depth_known = true;
     l.graphics.reset(l.recording, l.ready);
@@ -4161,36 +4377,73 @@ struct Targets {
     auto& r = registry();
     l.pfd_dirty = false;
     l.pfd_transition = false;
-    l.targets = {};
-    l.count = 0;
-    l.has_tracked_target = false;
+    clear_targets(l);
     l.depth = DXGI_FORMAT_UNKNOWN;
     l.depth_known = depth == nullptr;
     l.raw_om_known = false;
-    l.raw_rtvs = {};
-    l.raw_rtv_count = 0;
+    clear_raw_om(l);
     l.raw_has_dsv = depth != nullptr;
-    l.raw_dsv = {};
     // Only tracked views give a binding draw activity, source effects or a PFD
-    // draw, and rtv_filter proves none of the bound handles maps one. The depth
-    // format and descriptor snapshots are read only for a binding with a
-    // tracked selected target or a pending PFD draw (pending_rt): a recording
-    // Reset while idle can never have either, and an observed one without a
-    // pending draw would snapshot nothing. The locked lookup would then bind
-    // nothing, so those bindings skip the registry lock every thread shares.
-    // Live, observed recordings took it 8-20k times a second with cameras on.
+    // draw, and rtv_filter proves none of the bound handles maps one. For
+    // handles that hit rtv_filter, the sharded rtv_index resolves them without
+    // taking the global registry lock unless the binding is contended or
+    // touches a display/selected target on an observed recording (which still
+    // needs r.mutex for DSV lookup, routes, and descriptor snapshots).
     const bool pending = std::any_of(l.pending_rt.begin(), l.pending_rt.end(), [](bool side) { return side; });
-    if ((!recording_observed(l) || !pending) && !r.live_backfill.load(std::memory_order_relaxed) &&
-        !r.views_stale.load(std::memory_order_acquire) && count <= 8 && (!count || handles) &&
-        !(contiguous && count && handles[0].ptr > SIZE_MAX - SIZE_T{count - 1} * r.rtv_stride)) {
+    const bool observed = recording_observed(l);
+    if ((!observed || !pending) && !r.live_backfill.load(std::memory_order_relaxed) && !r.views_stale.load(std::memory_order_acquire) &&
+        count <= 8 && (!count || handles) && !(contiguous && count && handles[0].ptr > SIZE_MAX - SIZE_T{count - 1} * r.rtv_stride)) {
+      std::array<SIZE_T, 8> fast_handles{};
+      std::array<bool, 8> candidate{};
+      bool null_handle = false;
       bool tracked = false;
-      for (UINT i = 0; i < count && !tracked; ++i) {
+      for (UINT i = 0; i < count; ++i) {
         const auto handle = contiguous ? handles[0].ptr + SIZE_T{i} * r.rtv_stride : handles[i].ptr;
-        tracked = !handle || r.may_track_rtv(handle);
+        if (!handle) {
+          null_handle = true;
+          break;
+        }
+        fast_handles[i] = handle;
+        if (r.may_track_rtv(handle)) {
+          candidate[i] = true;
+          tracked = true;
+        }
       }
-      if (!tracked) {
+      if (!null_handle && !tracked) {
         l.count = count;
         return;
+      }
+      if (!null_handle && tracked) {
+        std::array<View, 8> resolved{};
+        bool resolved_ok = true;
+        bool has_any = false;
+        for (UINT i = 0; i < count && resolved_ok; ++i) {
+          if (!candidate[i])
+            continue;
+          const auto status = r.rtv_index.find(fast_handles[i], resolved[i]);
+          if (status == RtvIndex::Lookup::contended) {
+            resolved_ok = false;
+            break;
+          }
+          if (status == RtvIndex::Lookup::hit && resolved[i].resource) {
+            has_any = true;
+            if (observed && (resolved[i].resource->display_shape || maybe_selected(resolved[i].resource->native)))
+              resolved_ok = false;
+          }
+        }
+        if (resolved_ok && !r.views_stale.load(std::memory_order_acquire)) {
+          if (has_any) {
+            for (UINT i = 0; i < count; ++i)
+              if (resolved[i].resource) {
+                l.targets[i] = resolved[i];
+                l.targets[i].rtv = fast_handles[i];
+              }
+            l.targets_dirty = true;
+            l.has_tracked_target = true;
+          }
+          l.count = count;
+          return;
+        }
       }
     }
     const RegistryLock lock(r, wait_budget::recording_us, ContentionSite::registry_recording);
@@ -4227,6 +4480,7 @@ struct Targets {
       if (it != r.rtvs.end()) {
         l.targets[i] = it->second;
         l.targets[i].rtv = handle;
+        l.targets_dirty = true;
         if (it->second.resource) {
           l.has_tracked_target = true;
           if (r.routes.matches(it->second.resource->id, r.active_mask | r.calibration_mask))
@@ -4338,6 +4592,7 @@ struct Targets {
     l.native->OMSetRenderTargets(3, rtvs.data(), FALSE, nullptr);
     l.targets[0] = previous;
     l.targets[0].rtv = rtvs[0].ptr;
+    l.targets_dirty = true;
     l.has_tracked_target = true;
     r.cloud_merge_redirects.fetch_add(1, std::memory_order_relaxed);
   }
@@ -4357,9 +4612,7 @@ void pass_targets(void*,
   flush_pfd(*item, id, false);
   if (count > 8 || (count && !targets)) {
     item->pfd_dirty = false;
-    item->targets = {};
-    item->count = 0;
-    item->has_tracked_target = false;
+    clear_targets(*item);
     item->depth_known = false;
     return;
   }
@@ -4442,9 +4695,20 @@ struct ClearRenderTarget {
       note(l, l.targets[i]);
       return;
     }
+    auto& r = registry();
+    if (!r.views_stale.load(std::memory_order_acquire)) {
+      if (!r.may_track_rtv(handle.ptr))
+        return;
+      View fast_view{};
+      const auto status = r.rtv_index.find(handle.ptr, fast_view);
+      if (status != RtvIndex::Lookup::contended && !r.views_stale.load(std::memory_order_acquire)) {
+        if (status == RtvIndex::Lookup::hit)
+          note(l, fast_view);
+        return;
+      }
+    }
     View view{};
     {
-      auto& r = registry();
       const RegistryLock lock(r, wait_budget::recording_us, ContentionSite::registry_recording);
       if (!lock || r.views_stale.load(std::memory_order_acquire)) {
         // A clear of a possibly selected display went unattributed; a queue
@@ -5275,8 +5539,10 @@ void service_display_shadows(Registry& r, const runtime::QueuePatchConfig& confi
           format = DXGI_FORMAT_UNKNOWN;
       }
       const bool in_use = mode == Mode::queue || mode == Mode::restoring || (mode == Mode::direct && shadow.saved);
-      if (shadow.buffer && !in_use && !shadow_fits(shadow, area, format))
+      if (shadow.buffer && !in_use && !shadow_fits(shadow, area, format)) {
         released = std::exchange(shadow.buffer, nullptr);
+        refresh_planner_fast_state(r);
+      }
       if (!shadow.buffer && format != DXGI_FORMAT_UNKNOWN && r.device)
         device = r.device;
       if (shadow.mode == Mode::queue) {
@@ -5291,6 +5557,7 @@ void service_display_shadows(Registry& r, const runtime::QueuePatchConfig& confi
           shadow.mode = Mode::direct;
           shadow.fallback = true;
           shadow.clean = false;
+          refresh_planner_fast_state(r);
         }
       }
     }
@@ -5329,6 +5596,7 @@ void service_display_shadows(Registry& r, const runtime::QueuePatchConfig& confi
       if (buffer && !shadow.buffer && r.device == device) {
         shadow.buffer = std::exchange(buffer, nullptr);
         shadow.footprint = footprint;
+        refresh_planner_fast_state(r);
       }
     }
     release_shadow_buffer(buffer);
@@ -5390,6 +5658,7 @@ ID3D12Resource* take_snapshot(Registry& r) noexcept {
   auto* buffer = std::exchange(r.snapshot.buffer, nullptr);
   r.snapshot.target.reset();
   r.snapshot.planned_ms = r.snapshot.requested_ms = r.snapshot.plans = 0;
+  refresh_planner_fast_state(r);
   return buffer;
 }
 void release_snapshot_buffer(ID3D12Resource* buffer) noexcept {
@@ -5463,6 +5732,7 @@ DisplaySnapshotResult request_display_snapshot(std::uint64_t id, std::uint64_t n
       r.snapshot.serial = ++r.snapshot_serials;
       r.snapshot.plans = 0;
       r.snapshot.requested_ms = now ? now : 1;
+      refresh_planner_fast_state(r);
     }
   }
   // A buffer still held here was not stored: the texture went away meanwhile.
@@ -5718,6 +5988,7 @@ void reset_display_session() noexcept {
     } else
       ++i;
   }
+  r.rtv_index.erase_recovered();
   rearm_live_backfill(r);
   // Even an already empty/off setup must invalidate its published patch.
   r.queue_patch_generation.fetch_add(1, std::memory_order_release);
@@ -5767,6 +6038,7 @@ void set_aircraft_profile(std::uint32_t id) noexcept {
       }
     }
     std::erase_if(r.rtvs, [](const auto& entry) { return entry.second.recovered; });
+    r.rtv_index.erase_recovered();
     rearm_live_backfill(r);
     refresh_selected(r);
   }
@@ -5867,6 +6139,8 @@ void discover_pfds(std::uint64_t now) noexcept {
       } else
         ++i;
     }
+    if (resources)
+      r.rtv_index.erase_retired();
     // Displays are named by their panel marks only (bridge_main.cpp
     // service_mark_identity): live textures of this profile's display shape,
     // adopted per live named side as each resolves. Naming is automatic selection,

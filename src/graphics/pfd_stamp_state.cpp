@@ -12,14 +12,42 @@ std::uint64_t mask(UINT count) noexcept {
 }
 }  // namespace
 
+void PfdGraphicsState::clear_dirty_root_slots() noexcept {
+  for (UINT n = 0; n < dirty_root_slots_; ++n) {
+    layout_.parameters[n] = {};
+    values_[n] = {};
+    undefined_tables_[n] = false;
+  }
+  dirty_root_slots_ = 0;
+}
 void PfdGraphicsState::reset(std::uint64_t generation, bool native_observations) noexcept {
-  // The same value-initialized object as assigning PfdGraphicsState{}, built in
-  // place: the assignment built a 2.9 KB stack temporary and copied it on every
-  // native Reset and ClearState.
+  // Reset only the contiguous hot scalars; dirty_root_slots_ tracks which root
+  // slots need clearing on the next bind_root/bind_observed_root.
   static_assert(std::is_trivially_destructible_v<PfdGraphicsState>);
-  ::new (static_cast<void*>(this)) PfdGraphicsState{};
-  generation_ = generation;
+  invalid_reason_ = nullptr;
   observed_ = native_observations;
+  depth_bias_known_ = false;
+  strip_cut_known_ = false;
+  native_root_observed_ = false;
+  observed_arguments_ = false;
+  heaps_known_ = false;
+  generation_ = generation;
+  layout_generation_ = 0;
+  pipeline_ = nullptr;
+  dynamic_native_ = nullptr;
+  depth_bias_ = {};
+  strip_cut_ = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  sample_native_ = nullptr;
+  sample_count_ = 0;
+  sample_pixels_ = 0;
+  root_ = nullptr;
+  observed_word_count_ = 0;
+  heap_count_ = 0;
+  topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  viewport_count_ = 0;
+  scissor_count_ = 0;
+  layout_.valid = false;
+  layout_.count = 0;
 }
 void PfdGraphicsState::depth_bias(d3d12_extended::CommandList9* native, float bias, float clamp, float slope) noexcept {
   if (!native || (dynamic_native_ && dynamic_native_ != native) || !std::isfinite(bias) || !std::isfinite(clamp) || !std::isfinite(slope)) {
@@ -81,19 +109,21 @@ void PfdGraphicsState::bind_root(ID3D12RootSignature* root,
                                  bool exact_native_change) noexcept {
   if (root_ == root && layout_generation_ == generation && layout_.valid && layout.valid)
     return;
+  clear_dirty_root_slots();
   observed_arguments_ = false;
   root_ = root;
   layout_generation_ = generation;
-  layout_ = layout;
-  values_ = {};
   native_root_observed_ = exact_native_change && observed_;
-  undefined_tables_ = {};
-  constants_ = {};
-  constant_offsets_ = {};
-  if (!layout_.valid || layout_.count > 64) {
+  if (!layout.valid || layout.count > 64) {
     layout_.valid = false;
+    layout_.count = 0;
     return;
   }
+  layout_.valid = true;
+  layout_.count = layout.count;
+  for (UINT n = 0; n < layout_.count; ++n)
+    layout_.parameters[n] = layout.parameters[n];
+  dirty_root_slots_ = static_cast<std::uint8_t>(layout_.count);
   UINT offset = 0, cost = 0;
   for (UINT n = 0; n < layout_.count; ++n) {
     const auto& param = layout_.parameters[n];
@@ -123,10 +153,13 @@ void PfdGraphicsState::bind_root(ID3D12RootSignature* root,
 void PfdGraphicsState::bind_observed_root(ID3D12RootSignature* root, std::uint64_t generation) noexcept {
   if (observed_arguments_ && root_ == root && layout_generation_ == generation)
     return;
-  bind_root(root, generation, {}, true);
+  clear_dirty_root_slots();
   observed_arguments_ = true;
+  root_ = root;
+  layout_generation_ = generation;
+  layout_.count = 0;
+  native_root_observed_ = observed_;
   observed_word_count_ = 0;
-  observed_word_keys_ = {};
   // A list first encountered mid-recording is never admitted here. An observed
   // Reset or creation establishes the initial undefined root argument state.
   layout_.valid = observed_ && root && generation;
@@ -137,6 +170,7 @@ bool PfdGraphicsState::parameter(UINT index, PfdRootKind kind) noexcept {
     if (!param.count) {
       param = {kind, 1};
       layout_.count = std::max(layout_.count, index + 1);
+      dirty_root_slots_ = std::max<std::uint8_t>(dirty_root_slots_, static_cast<std::uint8_t>(layout_.count));
     }
   }
   if (!layout_.valid || index >= layout_.count || layout_.parameters[index].kind != kind) {

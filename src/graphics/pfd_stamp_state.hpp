@@ -100,35 +100,38 @@ class PfdGraphicsState {
   void restore(ID3D12GraphicsCommandList* native, PfdStateGroup group = PfdStateGroup::all) const noexcept;
 
  private:
+  void clear_dirty_root_slots() noexcept;
   bool parameter(UINT index, PfdRootKind kind) noexcept;
+  // Hot scalars written on every reset() stay together at the front of the object.
   const char* invalid_reason_ = nullptr;
   bool observed_ = false;
+  bool depth_bias_known_ = false;
+  bool strip_cut_known_ = false;
+  bool native_root_observed_ = false;
+  bool observed_arguments_ = false;
+  bool heaps_known_ = false;
+  std::uint8_t dirty_root_slots_ = 0;
   std::uint64_t generation_ = 0, layout_generation_ = 0;
   ID3D12PipelineState* pipeline_ = nullptr;
   d3d12_extended::CommandList9* dynamic_native_ = nullptr;
-  bool depth_bias_known_ = false, strip_cut_known_ = false;
   std::array<float, 3> depth_bias_{};
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut_ = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   ID3D12GraphicsCommandList1* sample_native_ = nullptr;
   UINT sample_count_ = 0, sample_pixels_ = 0;
-  std::array<D3D12_SAMPLE_POSITION, 16> sample_positions_{};
   ID3D12RootSignature* root_ = nullptr;
+  UINT observed_word_count_ = 0;
+  UINT heap_count_ = 0;
+  D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  UINT viewport_count_ = 0, scissor_count_ = 0;
+  // Large arrays stay after the hot scalars and are cleared only for dirty slots.
   PfdRootLayout layout_{};
   std::array<PfdRootValue, 64> values_{};
-  // Only a native signature change or native heap change can establish this.
-  // Missing public observations remain unknown and are never admitted.
-  bool native_root_observed_ = false;
   std::array<bool, 64> undefined_tables_{};
   std::array<std::uint32_t, 64> constants_{};
   std::array<std::uint8_t, 64> constant_offsets_{};
-  bool observed_arguments_ = false;
-  UINT observed_word_count_ = 0;
   std::array<std::uint16_t, 64> observed_word_keys_{};
-  bool heaps_known_ = false;
-  UINT heap_count_ = 0;
   std::array<ID3D12DescriptorHeap*, 2> heaps_{};
-  D3D12_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-  UINT viewport_count_ = 0, scissor_count_ = 0;
+  std::array<D3D12_SAMPLE_POSITION, 16> sample_positions_{};
   std::array<D3D12_VIEWPORT, 16> viewports_{};
   std::array<D3D12_RECT, 16> scissors_{};
 };

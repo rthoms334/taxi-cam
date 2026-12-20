@@ -230,6 +230,70 @@ int main() {
     check(!dynamic_state.complete(), "Mixed native identity refuses restoration");
     dynamic_state.reset(2, true);
     check(!dynamic_state.has_depth_bias() && !dynamic_state.has_strip_cut(), "Actual Reset clears dynamic overrides");
+    // Exercise repeated Reset and known <-> observed layout transitions with sparse indices.
+    {
+      PfdGraphicsState cycle;
+      PfdRootLayout sparse_layout{};
+      sparse_layout.valid = true;
+      sparse_layout.count = 6;
+      sparse_layout.parameters[0] = {PfdRootKind::constants, 2};
+      sparse_layout.parameters[1] = {PfdRootKind::table, 1};
+      sparse_layout.parameters[2] = {PfdRootKind::cbv, 1};
+      sparse_layout.parameters[3] = {PfdRootKind::srv, 1};
+      sparse_layout.parameters[4] = {PfdRootKind::uav, 1};
+      sparse_layout.parameters[5] = {PfdRootKind::table, 1};
+      const auto init_common = [&](PfdGraphicsState& st, std::uint64_t gen) {
+        st.reset(gen, true);
+        st.bind_pipeline(reinterpret_cast<ID3D12PipelineState*>(1));
+        st.topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D12_VIEWPORT vp{0, 0, 768, 1024, 0, 1};
+        st.viewports(0, 1, &vp);
+        const D3D12_RECT sc{0, 0, 768, 1024};
+        st.scissors(0, 1, &sc);
+      };
+      init_common(cycle, 10);
+      cycle.bind_observed_root(reinterpret_cast<ID3D12RootSignature*>(10), 10);
+      cycle.table(5, 0x5555);
+      cycle.descriptor(0, PfdRootKind::cbv, 0x1111);
+      check(cycle.complete(), "Observed sparse indices 5 and 0 must be complete");
+      init_common(cycle, 11);
+      cycle.bind_root(reinterpret_cast<ID3D12RootSignature*>(11), 11, sparse_layout, true);
+      check(!cycle.complete() && cycle.undefined_table_count() == 2,
+            "Reset + known layout must not leak previous observed values or tables");
+      cycle.constants(0, 0, 2, words);
+      cycle.descriptor(2, PfdRootKind::cbv, 0x2222);
+      cycle.descriptor(3, PfdRootKind::srv, 0x3333);
+      cycle.descriptor(4, PfdRootKind::uav, 0x4444);
+      check(cycle.complete(), "Known layout with undefined observed tables must complete");
+      cycle.table(1, 0xaaaa);
+      init_common(cycle, 12);
+      cycle.bind_observed_root(reinterpret_cast<ID3D12RootSignature*>(12), 12);
+      check(cycle.complete() && cycle.undefined_table_count() == 0, "Observed root after known layout must clear prior slots");
+      // Reusing previously occupied parameter indices with different kinds must succeed.
+      cycle.descriptor(5, PfdRootKind::srv, 0x9999);
+      cycle.table(0, 0x8888);
+      setter_calls.clear();
+      calls.clear();
+      cycle.restore(list, PfdStateGroup::root_bindings);
+      check(calls.size() == 2 && calls[0].slot == 32 && calls[0].index == 0 && calls[0].value == 0x8888 && calls[1].slot == 40 &&
+                calls[1].index == 5 && calls[1].value == 0x9999,
+            "Observed root after Reset + known layout leaked stale parameter kinds or values");
+      // A known layout smaller than the previous one must also clear trailing slots.
+      PfdRootLayout small_layout{};
+      small_layout.valid = true;
+      small_layout.count = 1;
+      small_layout.parameters[0] = {PfdRootKind::table, 1};
+      cycle.bind_root(reinterpret_cast<ID3D12RootSignature*>(13), 13, small_layout, true);
+      check(cycle.undefined_table_count() == 1, "Shrinking known layout leaked trailing undefined table");
+      init_common(cycle, 14);
+      cycle.bind_observed_root(reinterpret_cast<ID3D12RootSignature*>(14), 14);
+      cycle.descriptor(5, PfdRootKind::cbv, 0x7777);
+      setter_calls.clear();
+      calls.clear();
+      cycle.restore(list, PfdStateGroup::root_bindings);
+      check(calls.size() == 1 && calls[0].slot == 38 && calls[0].index == 5 && calls[0].value == 0x7777,
+            "Sparse index 5 after shrinking layout leaked old kind or value");
+    }
     std::puts("PASS dynamic PSO replay: exact bias/cut after PSO, same-PSO reset, native identity and invalid input guards.");
     std::puts("PASS subset replay: exact pipeline/root/raster setter sequences, optional state, full default and invalid-group refusal.");
     std::puts(

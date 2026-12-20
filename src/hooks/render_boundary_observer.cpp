@@ -47,6 +47,7 @@ struct Slot {
 struct Identity {
   std::uint64_t generation = 0;
   bool active = false, suspended = false, invalid = false, prior_work = false, pass_closed = false;
+  bool operator==(const Identity&) const = default;
 };
 // D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH (0x8) and
 // D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_STENCIL (0x10) are legal Agility SDK
@@ -68,12 +69,12 @@ struct alignas(64) Shard {
   // Starts at 1; 0 means "not read from this shard".
   alignas(64) std::atomic<std::uint64_t> changes{1};
 };
-std::array<Shard, 64> shards;
+std::array<Shard, 256> shards;
 constexpr std::size_t kMaximumIdentities = 8192;
 std::atomic<std::size_t> identity_count{0};
 Shard& shard_for(const ID3D12GraphicsCommandList* key) noexcept {
   const auto hash = (reinterpret_cast<std::uintptr_t>(key) >> 4) * 0x9e3779b97f4a7c15ull;
-  return shards[(hash >> 58) & 63];
+  return shards[(hash >> 56) & 255];
 }
 Callbacks callbacks;
 // Read on every hook call. Kept off the lines of the counters below, which
@@ -174,7 +175,9 @@ struct Lock {
 struct ShardLock {
   Shard& shard;
   bool exclusive;
-  ShardLock(Shard& value, bool write) : shard(value), exclusive(write) {
+  bool bump = true;
+  std::uint64_t* published = nullptr;
+  ShardLock(Shard& value, bool write, std::uint64_t* out = nullptr) : shard(value), exclusive(write), published(out) {
     if (write)
       AcquireSRWLockExclusive(&shard.lock);
     else
@@ -182,7 +185,11 @@ struct ShardLock {
   }
   ~ShardLock() {
     if (exclusive) {
-      shard.changes.fetch_add(1, std::memory_order_release);
+      if (bump) {
+        const auto next = shard.changes.fetch_add(1, std::memory_order_release) + 1;
+        if (published)
+          *published = next;
+      }
       ReleaseSRWLockExclusive(&shard.lock);
     } else {
       ReleaseSRWLockShared(&shard.lock);
@@ -253,18 +260,18 @@ thread_local unsigned next_cached_identity = 0;
 // changes receives the list's shard count for a direct hit, else 0.
 // The miss path is out of line so a cache hit, on nearly every hook call,
 // needs no callee-saved register spills.
-[[gnu::noinline]] Identity lookup_miss(Shard& shard, ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept;
-Identity lookup(ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept {
-  auto& shard = shard_for(list);
-  const auto now = shard.changes.load(std::memory_order_acquire);
-  for (const auto& entry : cached_identities)
-    if (entry.list == list && entry.changes == now) {
-      changes = now;
-      return entry.value;
+void cache_direct_identity(ID3D12GraphicsCommandList* list, std::uint64_t changes, const Identity& value) noexcept {
+  for (auto& entry : cached_identities)
+    if (entry.list == list) {
+      entry = {list, changes, value};
+      return;
     }
-  return lookup_miss(shard, list, changes);
+  cached_identities[next_cached_identity++ % cached_identities.size()] = {list, changes, value};
 }
-Identity lookup_miss(Shard& shard, ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept {
+Identity lookup_miss(Shard& shard,
+                     ID3D12GraphicsCommandList* list,
+                     std::uint64_t& changes,
+                     ID3D12GraphicsCommandList** resolved_key) noexcept {
   changes = 0;
   bool found = false;
   Identity direct{};
@@ -279,12 +286,41 @@ Identity lookup_miss(Shard& shard, ID3D12GraphicsCommandList* list, std::uint64_
     }
   }
   if (found) {
-    cached_identities[next_cached_identity++ % cached_identities.size()] = {list, observed, direct};
+    cache_direct_identity(list, observed, direct);
     changes = observed;
+    if (resolved_key)
+      *resolved_key = list;
     return direct;
   }
   const auto key = identity_key(list);
+  if (resolved_key)
+    *resolved_key = key;
   return key == list ? Identity{} : find_identity(key, found);
+}
+[[gnu::noinline]] Identity lookup_miss(Shard& shard, ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept;
+Identity lookup(ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept {
+  auto& shard = shard_for(list);
+  const auto now = shard.changes.load(std::memory_order_acquire);
+  for (const auto& entry : cached_identities)
+    if (entry.list == list && entry.changes == now) {
+      changes = now;
+      return entry.value;
+    }
+  return lookup_miss(shard, list, changes);
+}
+Identity lookup_miss(Shard& shard, ID3D12GraphicsCommandList* list, std::uint64_t& changes) noexcept {
+  return lookup_miss(shard, list, changes, nullptr);
+}
+Identity resolve_identity(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList*& key) noexcept {
+  auto& shard = shard_for(list);
+  const auto now = shard.changes.load(std::memory_order_acquire);
+  for (const auto& entry : cached_identities)
+    if (entry.list == list && entry.changes == now) {
+      key = list;
+      return entry.value;
+    }
+  std::uint64_t changes = 0;
+  return lookup_miss(shard, list, changes, &key);
 }
 Identity lookup(ID3D12GraphicsCommandList* list) noexcept {
   std::uint64_t changes = 0;
@@ -631,43 +667,54 @@ void STDMETHODCALLTYPE begin(ID3D12GraphicsCommandList4* list,
     original(list, count, targets, depth, flags);
     return;
   }
-  const auto key = identity_key(list);
   const Guard guard;
   const hook_timing::Scope timing(hook_timing::render_pass);
-  const auto identity = lookup(key);
+  ID3D12GraphicsCommandList* key = list;
+  const auto identity = resolve_identity(list, key);
   bool ordinary_access = false;
   if (identity.generation) {
-    auto& shard = shard_for(key);
-    const ShardLock lock(shard, true);
-    auto& identities = shard.identities;
-    const auto it = identities.find(key);
-    if (it != identities.end() && it->second.generation == identity.generation) {
-      auto& value = it->second;
-      if (value.active)
-        value.invalid = true;
-      if ((static_cast<UINT>(flags) & ~known_render_pass_flags) != 0)
-        value.invalid = true;
-      // PRESERVE_LOCAL passes permit state setup between passes, but no added
-      // GPU operations. Refuse their entire recording rather than inferring a
-      // resource's local-access lifetime from later barrier state alone.
-      ordinary_access = count <= 8 && (!count || targets);
-      if (ordinary_access)
-        for (UINT n = 0; n < count; ++n)
-          if (static_cast<UINT>(targets[n].BeginningAccess.Type) > 3 || static_cast<UINT>(targets[n].EndingAccess.Type) > 3)
-            ordinary_access = false;
-      if (depth && (static_cast<UINT>(depth->DepthBeginningAccess.Type) > 3 || static_cast<UINT>(depth->DepthEndingAccess.Type) > 3 ||
-                    static_cast<UINT>(depth->StencilBeginningAccess.Type) > 3 || static_cast<UINT>(depth->StencilEndingAccess.Type) > 3))
-        ordinary_access = false;
-      if (!ordinary_access)
-        value.invalid = true;
-      // A resuming pass can continue another command list. Only its completed,
-      // nonsuspending End permits capture again; no intervening copy is added.
-      if (value.suspended && (flags & D3D12_RENDER_PASS_FLAG_RESUMING_PASS) == 0)
-        value.invalid = true;
-      value.active = true;
-      value.pass_closed = false;
-      value.suspended = (flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
+    Identity updated{};
+    std::uint64_t new_changes = 0;
+    bool mutated = false;
+    {
+      auto& shard = shard_for(key);
+      ShardLock lock(shard, true, &new_changes);
+      auto& identities = shard.identities;
+      const auto it = identities.find(key);
+      if (it == identities.end() || it->second.generation != identity.generation) {
+        lock.bump = false;
+      } else {
+        auto& value = it->second;
+        if (value.active)
+          value.invalid = true;
+        if ((static_cast<UINT>(flags) & ~known_render_pass_flags) != 0)
+          value.invalid = true;
+        // PRESERVE_LOCAL passes permit state setup between passes, but no added
+        // GPU operations. Refuse their entire recording rather than inferring a
+        // resource's local-access lifetime from later barrier state alone.
+        ordinary_access = count <= 8 && (!count || targets);
+        if (ordinary_access)
+          for (UINT n = 0; n < count; ++n)
+            if (static_cast<UINT>(targets[n].BeginningAccess.Type) > 3 || static_cast<UINT>(targets[n].EndingAccess.Type) > 3)
+              ordinary_access = false;
+        if (depth && (static_cast<UINT>(depth->DepthBeginningAccess.Type) > 3 || static_cast<UINT>(depth->DepthEndingAccess.Type) > 3 ||
+                      static_cast<UINT>(depth->StencilBeginningAccess.Type) > 3 || static_cast<UINT>(depth->StencilEndingAccess.Type) > 3))
+          ordinary_access = false;
+        if (!ordinary_access)
+          value.invalid = true;
+        // A resuming pass can continue another command list. Only its completed,
+        // nonsuspending End permits capture again; no intervening copy is added.
+        if (value.suspended && (flags & D3D12_RENDER_PASS_FLAG_RESUMING_PASS) == 0)
+          value.invalid = true;
+        value.active = true;
+        value.pass_closed = false;
+        value.suspended = (flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
+        updated = value;
+        mutated = true;
+      }
     }
+    if (mutated && key == list && new_changes)
+      cache_direct_identity(list, new_changes, updated);
   }
   if (identity.generation && callbacks.pass_began)
     callbacks.pass_began(callbacks.context, key, identity.generation, flags, ordinary_access);
@@ -692,9 +739,9 @@ void end_impl(ID3D12GraphicsCommandList4* list, End original) noexcept {
     return;
   }
   const hook_timing::Scope timing(hook_timing::render_pass);
-  const auto key = identity_key(list);
   const Guard guard;
-  const auto identity = lookup(key);
+  ID3D12GraphicsCommandList* key = list;
+  const auto identity = resolve_identity(list, key);
   // ReShade's proxy End and the active-pass vtable End are separate calls.
   // A repeated End of an ordinary pass that already closed is not PassState.
   // An End with no Begin still invalidates: pass_closed is false.
@@ -711,18 +758,29 @@ void end_impl(ID3D12GraphicsCommandList4* list, End original) noexcept {
   // End access can discard/resolve; no image is copied here and no RTV binding
   // is presumed to survive. Only later actual transitions prove layout/state.
   if (identity.generation) {
-    auto& shard = shard_for(key);
-    const ShardLock lock(shard, true);
-    auto& identities = shard.identities;
-    const auto it = identities.find(key);
-    if (it != identities.end() && it->second.generation == identity.generation) {
-      if (!it->second.active)
-        it->second.invalid = true;
-      it->second.active = false;
-      it->second.pass_closed = true;
-      if (!it->second.invalid && !it->second.suspended)
-        it->second.prior_work = true;
+    Identity updated{};
+    std::uint64_t new_changes = 0;
+    bool mutated = false;
+    {
+      auto& shard = shard_for(key);
+      ShardLock lock(shard, true, &new_changes);
+      auto& identities = shard.identities;
+      const auto it = identities.find(key);
+      if (it == identities.end() || it->second.generation != identity.generation) {
+        lock.bump = false;
+      } else {
+        if (!it->second.active)
+          it->second.invalid = true;
+        it->second.active = false;
+        it->second.pass_closed = true;
+        if (!it->second.invalid && !it->second.suspended)
+          it->second.prior_work = true;
+        updated = it->second;
+        mutated = true;
+      }
     }
+    if (mutated && key == list && new_changes)
+      cache_direct_identity(list, new_changes, updated);
   }
 }
 void STDMETHODCALLTYPE end(ID3D12GraphicsCommandList4* list) noexcept {
@@ -1354,11 +1412,28 @@ Identity* same_key_identity(Shard& shard, ID3D12GraphicsCommandList* list, std::
   return it != shard.identities.end() && it->second.generation == generation ? &it->second : nullptr;
 }
 void successful_reset(ID3D12GraphicsCommandList* list, std::uint64_t generation) noexcept {
+  const Identity desired{generation, false, false, !enabled.load(std::memory_order_acquire)};
   {
-    auto& shard = shard_for(list);
-    const ShardLock lock(shard, true);
-    if (auto* identity = same_key_identity(shard, list, generation)) {
-      *identity = Identity{generation, false, false, !enabled.load(std::memory_order_acquire)};
+    std::uint64_t published = 0;
+    bool hit = false;
+    {
+      auto& shard = shard_for(list);
+      ShardLock lock(shard, true, &published);
+      if (auto* identity = same_key_identity(shard, list, generation)) {
+        hit = true;
+        if (*identity == desired) {
+          lock.bump = false;
+          published = shard.changes.load(std::memory_order_relaxed);
+        } else {
+          *identity = desired;
+        }
+      } else {
+        lock.bump = false;
+      }
+    }
+    if (hit) {
+      if (published)
+        cache_direct_identity(list, published, desired);
       return;
     }
   }
@@ -1366,11 +1441,13 @@ void successful_reset(ID3D12GraphicsCommandList* list, std::uint64_t generation)
   if (key == list)
     return;
   auto& shard = shard_for(key);
-  const ShardLock lock(shard, true);
+  ShardLock lock(shard, true);
   auto& identities = shard.identities;
   const auto it = identities.find(key);
   if (it != identities.end() && it->second.generation == generation)
-    it->second = Identity{generation, false, false, !enabled.load(std::memory_order_acquire)};
+    it->second = desired;
+  else
+    lock.bump = false;
 }
 void reset_failed(ID3D12GraphicsCommandList* list, std::uint64_t generation) noexcept {
   invalidate_recording(list, generation, InvalidationResetFailed);

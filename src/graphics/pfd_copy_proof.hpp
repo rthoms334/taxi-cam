@@ -15,7 +15,10 @@ class PfdCopyProof {
     bool operator==(const Key&) const = default;
   };
   void reset(bool observed) noexcept {
-    slots_ = {};
+    if (any_slot_) {
+      slots_ = {};
+      any_slot_ = false;
+    }
     known_ = observed;
   }
   void invalidate() noexcept { known_ = false; }
@@ -45,6 +48,7 @@ class PfdCopyProof {
       invalidate();
       return;
     }
+    any_slot_ = true;
     slot->ready = Mode::unknown;
     // A second matching transition before a completed draw is deliberately
     // ambiguous here (including duplicate/split sequences), never last-wins.
@@ -97,6 +101,7 @@ class PfdCopyProof {
     return nullptr;
   }
   std::array<Slot, 2> slots_{};
+  bool any_slot_ = false;
   bool known_ = false;
 };
 }  // namespace taxi_camera::standalone

@@ -719,13 +719,26 @@ int main() {
     extended->BeginRenderPass(0, nullptr, nullptr, static_cast<D3D12_RENDER_PASS_FLAGS>(0x20u));
     extended->EndRenderPass();
     check_legacy(1, &transition, 0, "Unknown render-pass flag was treated as ordinary");
+    {
+      // Direct registered native BeginRenderPass/EndRenderPass must avoid
+      // UnwrappedObject QueryInterface calls; proxy calls still unwrap.
+      obs::successful_reset(list, 1);
+      obs::successful_reset(list, 1);  // Already-clean Reset must keep pass/draw transitions intact.
+      const auto unwraps_before_direct = unwrap_queries.load();
+      extended->BeginRenderPass(0, nullptr, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+      extended->EndRenderPass();
+      require(unwrap_queries == unwraps_before_direct, "Direct BeginRenderPass/EndRenderPass invoked unwrap QueryInterface");
+      check_legacy(1, &transition, 1, "Clean repeated Reset + direct render pass broke subsequent barrier proof");
+    }
     obs::successful_reset(list, 1);
     list->DrawInstanced(3, 1, 0, 0);
     Fake proxy{table.data()};
     unwrap_proxy = reinterpret_cast<ID3D12GraphicsCommandList*>(&proxy);
     unwrap_native = list;
+    const auto unwraps_before_proxy_pass = unwrap_queries.load();
     auto* proxy_list = reinterpret_cast<ID3D12GraphicsCommandList4*>(&proxy);
     proxy_list->BeginRenderPass(0, nullptr, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+    require(unwrap_queries > unwraps_before_proxy_pass, "Proxy BeginRenderPass skipped unwrap QueryInterface");
     require(evidence.pass_list == list, "ReShade proxy Begin did not report the native command list");
     check_legacy(1, &transition, 0, "ReShade proxy Begin left the native pass inactive");
     proxy_list->EndRenderPass();
