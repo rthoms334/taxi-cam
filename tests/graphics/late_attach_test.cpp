@@ -835,6 +835,61 @@ void a350_door_camera_backfill_case() {
   expect("two named sides do not close a 3-side A350 V2 profile", r.live_backfill.load(), true);
   win::set_named_targets({420, 421, 422});
   expect("all three named A350 V2 sides close live_backfill", r.live_backfill.load(), false);
+
+  // A350 V2 with a different-shape side-2 texture: display_set_ready must not count it toward 6 profile displays,
+  // and named_set_ready must reject it on a pilot side while accepting it on side 2 before discover_pfds routes it.
+  clear_fixture(r);
+  r.profile = a350;
+  win::set_panel_discovery(true, false);
+  r.backfill_full_window = false;
+  r.live_backfill = true;
+  for (unsigned i = 0; i < 5; ++i) {
+    items[i] = display(i);
+    items[i]->id = 430 + i;
+    items[i]->desc.Width = profiles::A359.width;
+    items[i]->desc.Height = profiles::A359.height;
+    items[i]->desc.MipLevels = 5;
+    items[i]->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    seed_observed_display(r, items[i]);
+    win::replace_view(r, 0x73100 + 32 * i, {items[i], DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
+  }
+  auto fap = display(5);
+  fap->id = 435;
+  fap->desc.Width = 2048;
+  fap->desc.Height = 1744;
+  fap->desc.MipLevels = 5;
+  fap->desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  r.seen_resources.remember(fap->native);
+  fap->display_shape = win::display_shaped(fap->desc);
+  r.resources[fap->native] = fap;
+  win::replace_view(r, 0x731a0, {fap, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
+  expect("2048x1744 panel is not an A350 display shape",
+         profiles::matches_display(*a350, 2048, 1744, 5, DXGI_FORMAT_R8G8B8A8_UNORM), false);
+  expect("2048x1744 panel is a valid panel texture shape",
+         profiles::panel_texture_shape(2048, 1744, 5, DXGI_FORMAT_R8G8B8A8_UNORM), true);
+
+  win::set_named_targets({430, 0, 435});
+  win::discover_pfds(1000);
+  expect("A350 routes named different-shape panel to side 2", win::target_ids()[2], fap->id);
+  expect("routed/named different-shape panel is a display_item", win::display_item(r, *fap), true);
+  expect("five A350 displays plus a named/routed different-shape lower panel do not satisfy display_set_ready",
+         win::display_set_ready(r, 6, DXGI_FORMAT_R8G8B8A8_UNORM, 5), false);
+  expect("five A350 displays plus an incomplete named set with lower panel do not satisfy backfill_resources_ready",
+         win::backfill_resources_ready(r), false);
+  expect("A350 live_backfill stays open with only five profile displays and an incomplete named set",
+         r.live_backfill.load(), true);
+
+  r.routes.reset();
+  win::set_named_targets({435, 431, 430});
+  expect("A350 named_set_ready rejects a different-shape panel on a pilot side", win::named_set_ready(r), false);
+  expect("A350 live_backfill stays open when a pilot side names a different-shape panel", r.live_backfill.load(), true);
+
+  win::set_named_targets({430, 431, 435});
+  expect("A350 named_set_ready accepts a different-shape lower panel before routing", win::named_set_ready(r), true);
+  expect("A350 backfill_resources_ready accepts a complete named set with a different-shape lower panel",
+         win::backfill_resources_ready(r), true);
+  expect("A350 live_backfill closes once all three named sides including a different-shape lower panel have RTVs",
+         r.live_backfill.load(), false);
   profiles::publish_override(&profiles::A359, {});
   clear_fixture(r);
 }
@@ -948,6 +1003,30 @@ void a380_different_shape_lower_panel_case() {
   win::set_named_targets({pfd0->id, pfd1->id, mfd2->id});
   expect("replacement lower panel with known RTV does not rearm live_backfill", r.live_backfill.load(), false);
 
+  // Readiness with only one profile PFD plus a named and routed different-shape lower panel must stay false.
+  clear_fixture(r);
+  win::set_aircraft_profile(profiles::A380.id);
+  win::set_panel_discovery(true, false);
+  const auto sole_pfd = make_panel(0, 511, 768, 1024);
+  const auto placed_mfd = make_panel(1, 512, 1646, 1024);
+  seed_observed_display(r, sole_pfd);
+  win::replace_view(r, 0x74100, {sole_pfd, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
+  r.seen_resources.remember(placed_mfd->native);
+  placed_mfd->display_shape = win::display_shaped(placed_mfd->desc);
+  r.resources[placed_mfd->native] = placed_mfd;
+  win::replace_view(r, 0x74120, {placed_mfd, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0});
+  win::set_named_targets({sole_pfd->id, 0, placed_mfd->id});
+  win::discover_pfds(1000);
+  expect("discover_pfds routes the named MFD to side 2 with only one PFD seeded", win::target_ids()[2], placed_mfd->id);
+  expect("named and routed different-shape MFD counts as a display_item", win::display_item(r, *placed_mfd), true);
+  expect("one PFD plus a named/routed different-shape MFD does not satisfy A380 display_set_ready",
+         win::display_set_ready(r, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 5), false);
+  expect("one PFD plus a named/routed different-shape MFD does not satisfy backfill_resources_ready",
+         win::backfill_resources_ready(r), false);
+  win::service_live_backfill(10000, 2);
+  win::service_live_backfill(10000 + win::LiveBackfillAssociateMs, 2);
+  expect("A380X keeps live_backfill open while second PFD is missing despite named/routed MFD", r.live_backfill.load(), true);
+
   profiles::publish_override(&profiles::A380, {});
   clear_fixture(r);
 }
@@ -988,13 +1067,33 @@ void panel_setup_and_discovered_backfill_case() {
   expect("closing Displays keeps panel_discovery on for lower_any_panel", win::panel_discovery(), true);
   profiles::publish_override(&profiles::A359, {});
 
-  // Part B: Unknown aircraft holds live_backfill open; set-up (DiscoveredProfileId) aircraft closes once named_set_ready.
+  // Part B: Backfill hold overrides an otherwise-ready display set, unmatched aircraft (null profile)
+  // keeps backfill open, and a set-up (DiscoveredProfileId) aircraft closes once named_set_ready.
   clear_fixture(r);
+  for (unsigned i = 0; i < 2; ++i) {
+    auto pfd = display(i);
+    pfd->id = 650 + i;
+    pfd->desc.Width = profiles::A380.width;
+    pfd->desc.Height = profiles::A380.height;
+    pfd->desc.MipLevels = profiles::A380.mips;
+    pfd->desc.Format = static_cast<DXGI_FORMAT>(profiles::A380.formats[0]);
+    seed_observed_display(r, pfd);
+    win::replace_view(r, 0x75800 + 32 * i, {pfd, pfd->desc.Format, 0, 0});
+  }
+  expect("seeded A380 PFDs are ready before the backfill hold is set", win::backfill_resources_ready(r), true);
   win::set_panel_discovery(true, true);
-  expect("unknown aircraft holds backfill_resources_ready false", win::backfill_resources_ready(r), false);
+  expect("backfill hold suppresses backfill_resources_ready even with ready PFDs", win::backfill_resources_ready(r), false);
+  win::service_live_backfill(1000, 2);
+  win::service_live_backfill(1000 + win::LiveBackfillAssociateMs * 4, 2);
+  expect("backfill hold keeps live_backfill open indefinitely despite ready PFDs", r.live_backfill.load(), true);
+
+  clear_fixture(r);
+  r.profile = nullptr;
+  win::set_panel_discovery(true, true);
+  expect("unmatched aircraft with null profile holds backfill_resources_ready false", win::backfill_resources_ready(r), false);
   win::service_live_backfill(1000, 0);
   win::service_live_backfill(1000 + win::LiveBackfillAssociateMs * 4, 0);
-  expect("unknown aircraft keeps live_backfill open indefinitely", r.live_backfill.load(), true);
+  expect("unmatched aircraft with null profile keeps live_backfill open indefinitely", r.live_backfill.load(), true);
 
   profiles::DiscoveredLayout layout{};
   std::strcpy(layout.key, "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_CFM_SL");
