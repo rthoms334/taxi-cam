@@ -119,6 +119,8 @@ void publish_and_detect() {
   set_up.detected_profile = profiles::DiscoveredProfileId;
   std::strcpy(set_up.path.data(), Fenix320);
   require(native_camera::next_panel_discovery(false, set_up), "A set-up aircraft keeps every panel texture tracked");
+  require(!native_camera::next_unknown_aircraft(false, set_up) && !native_camera::next_unknown_aircraft(true, set_up),
+          "A set-up aircraft does not hold backfill open as unknown");
   require(profiles::detect_aircraft("ATCCOM.ATC_NAME AIRBUS.0.text", Fenix320) == profiles::DiscoveredProfileId,
           "The set-up variant is detected");
   require(!profiles::detect_aircraft("ATCCOM.ATC_NAME AIRBUS.0.text", Fenix321), "Another preset is not");

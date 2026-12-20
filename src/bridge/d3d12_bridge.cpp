@@ -904,10 +904,13 @@ void observe_safely(F&& action) noexcept {
       r.active_mask = r.calibration_mask = 0;
   }
 }
-// Aircraft discovery: while no profile matches the loaded aircraft, every panel
-// texture is tracked like a display so the panel table can name it and PFD
-// routing can take its picture. Profile aircraft keep catalog shapes only.
+// Aircraft discovery: tracks every panel texture like a display so the panel
+// table can name it and snapshots can picture it (unmatched aircraft, set-up
+// aircraft, Displays setup, or a pilot pair's placed lower display).
+// panel_backfill_hold keeps live_backfill open indefinitely only while there is
+// no closed display set (unmatched aircraft or Displays setup open).
 std::atomic<bool> panel_discovery_on{};
+std::atomic<bool> panel_backfill_hold{};
 // Every VCockpit panel texture logged so far is a multi-mip R8G8B8A8_UNORM
 // render target; camera and scene buffers use other formats or one mip.
 bool panel_texture_desc(const D3D12_RESOURCE_DESC& d) noexcept {
@@ -964,16 +967,28 @@ bool same_device(ID3D12Device* device) noexcept {
 constexpr std::uint64_t LiveBackfillAdmitMs = 3000;
 constexpr std::uint64_t LiveBackfillAssociateMs = 10000;
 static_assert(LiveBackfillAdmitMs < LiveBackfillAssociateMs);
-// A texture of the profile's display shape, or the one routed to a placed
-// lower display that is another panel (lower_any_panel): only that texture,
-// so readiness and backfill still count the profile's displays alone.
-bool display_item(const Registry& r, const Resource& item) noexcept {
-  if (!item.alive)
+// Whether `item` is eligible for `side`: the profile's display shape, or any
+// cockpit panel texture for a pilot pair's placed lower display (side 2).
+bool side_display_item(const Registry& r, unsigned side, const Resource& item) noexcept {
+  if (!r.profile || !item.alive || side >= r.profile->sides || side >= MaxDisplaySides)
     return false;
   const UINT width = static_cast<UINT>(item.desc.Width), height = item.desc.Height, mips = item.desc.MipLevels,
              format = static_cast<UINT>(item.desc.Format);
   return profiles::matches_display(*r.profile, width, height, mips, format) ||
-         (profiles::lower_any_panel(*r.profile) && item.id && item.id == r.routes.targets[MaxDisplaySides - 1] &&
+         (side == MaxDisplaySides - 1 && profiles::lower_any_panel(*r.profile) &&
+          profiles::panel_texture_shape(width, height, mips, format));
+}
+// A texture of the profile's display shape, or the one routed or named for a
+// placed lower display that is another panel (lower_any_panel): only that
+// texture, so readiness and backfill still count the profile's displays alone.
+bool display_item(const Registry& r, const Resource& item) noexcept {
+  if (!r.profile || !item.alive)
+    return false;
+  const UINT width = static_cast<UINT>(item.desc.Width), height = item.desc.Height, mips = item.desc.MipLevels,
+             format = static_cast<UINT>(item.desc.Format);
+  return profiles::matches_display(*r.profile, width, height, mips, format) ||
+         (profiles::lower_any_panel(*r.profile) && item.id &&
+          (item.id == r.routes.targets[MaxDisplaySides - 1] || item.id == r.named_targets[MaxDisplaySides - 1]) &&
           profiles::panel_texture_shape(width, height, mips, format));
 }
 unsigned live_display_resources(const Registry& r) noexcept {
@@ -986,10 +1001,14 @@ unsigned live_display_resources(const Registry& r) noexcept {
   return n;
 }
 bool display_set_ready(const Registry& r, unsigned need, DXGI_FORMAT format, UINT mips) noexcept {
+  if (!r.profile)
+    return false;
   unsigned n = 0;
   for (const auto& [native, item] : r.resources) {
     (void)native;
-    if (!item || !display_item(r, *item))
+    if (!item || !item->alive ||
+        !profiles::matches_display(*r.profile, static_cast<UINT>(item->desc.Width), item->desc.Height, item->desc.MipLevels,
+                                   static_cast<UINT>(item->desc.Format)))
       continue;
     if (item->desc.MipLevels == mips && item->desc.Format == format && ++n == need)
       return true;
@@ -998,13 +1017,15 @@ bool display_set_ready(const Registry& r, unsigned need, DXGI_FORMAT format, UIN
 }
 // Every side's named texture is tracked as a live display of the profile.
 bool named_set_ready(const Registry& r) noexcept {
+  if (!r.profile)
+    return false;
   for (unsigned side = 0; side < r.profile->sides && side < MaxDisplaySides; ++side) {
     const auto id = r.named_targets[side];
     bool live = false;
     for (const auto& [native, item] : r.resources) {
       (void)native;
       if (id && item->id == id) {
-        live = item->alive && display_item(r, *item);
+        live = side_display_item(r, side, *item);
         break;
       }
     }
@@ -1016,8 +1037,9 @@ bool named_set_ready(const Registry& r) noexcept {
 // The aircraft's own display set. A generic pair, or another mip/format that
 // still matches the profile size, must not end discovery.
 bool backfill_resources_ready(const Registry& r) noexcept {
-  // Discovery has no display set: panel textures first drawn later still join.
-  if (!r.profile || panel_discovery_on.load(std::memory_order_relaxed))
+  // Discovery without a closed display set (unmatched aircraft or Displays
+  // setup open) keeps backfill open so panel textures first drawn later join.
+  if (!r.profile || panel_backfill_hold.load(std::memory_order_relaxed))
     return false;
   if (r.profile->id == profiles::A359.id || r.profile->id == profiles::A35K.id)
     return display_set_ready(r, 6, DXGI_FORMAT_R8G8B8A8_UNORM, 5) || named_set_ready(r);
@@ -3125,9 +3147,17 @@ void plan_display_submission(void*,
         continue;
       auto* native = reinterpret_cast<ID3D12Resource*>(exit.key.resource);
       const auto found = r.resources.find(native);
-      if (found == r.resources.end() || !found->second->alive || found->second->id != exit.key.generation ||
-          !display_item(r, *found->second))
+      if (found == r.resources.end() || !found->second->alive || found->second->id != exit.key.generation)
         continue;
+      if (!display_item(r, *found->second)) {
+        // Tracked non-profile panel textures (e.g. a different-shape placed
+        // lower display or an unknown aircraft's panels) still record
+        // submission activity so the mark scan pictures them, without counting
+        // as profile display exits.
+        if (found->second->display_shape)
+          found->second->submission_activity.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
       ++candidates;
       // A submitted, identity-qualified RT completion is independent of camera
       // demand. Keep this distinct from actual draws and preserve side ordering.
@@ -5415,16 +5445,59 @@ DisplaySnapshotPoll poll_display_snapshot(std::uint64_t now) noexcept {
 void set_named_targets(const std::array<std::uint64_t, MaxDisplaySides>& ids) noexcept {
   auto& r = registry();
   const WorkerRegistryLock lock(r);
-  r.named_targets = ids;
-}
-void set_panel_discovery(bool on) noexcept {
-  if (panel_discovery_on.exchange(on, std::memory_order_relaxed) == on || !on)
+  if (ids == r.named_targets)
     return;
-  // Panel textures that already exist join on their next render-target
-  // transition: forget what the live scan has seen and reopen it.
-  auto& r = registry();
-  const WorkerRegistryLock lock(r);
-  rearm_live_backfill(r);
+  const auto previous = r.named_targets;
+  r.named_targets = ids;
+  bool needs_rtv = false;
+  for (unsigned side = 0; r.profile && side < r.profile->sides && side < MaxDisplaySides; ++side) {
+    const auto id = ids[side];
+    if (!id || id == previous[side])
+      continue;
+    for (const auto& [native, item] : r.resources) {
+      if (!item || item->id != id)
+        continue;
+      if (!side_display_item(r, side, *item))
+        break;
+      remember_backfill_display(r, native);
+      bool has_rtv = false;
+      for (const auto& [handle, view] : r.rtvs) {
+        (void)handle;
+        if (view.resource == item && !view.mip) {
+          has_rtv = true;
+          break;
+        }
+      }
+      if (!has_rtv)
+        needs_rtv = true;
+      break;
+    }
+  }
+  if (needs_rtv) {
+    if (!r.live_backfill.load(std::memory_order_relaxed))
+      rearm_live_backfill(r);
+    else
+      r.backfill_inventory_ms = 0;
+  } else {
+    maybe_stop_live_backfill(r);
+  }
+}
+void set_panel_discovery(bool on, bool hold_backfill) noexcept {
+  if (panel_discovery_on.load(std::memory_order_relaxed) == on && panel_backfill_hold.load(std::memory_order_relaxed) == hold_backfill)
+    return;
+  const bool was_on = panel_discovery_on.exchange(on, std::memory_order_relaxed);
+  const bool was_hold = panel_backfill_hold.exchange(hold_backfill, std::memory_order_relaxed);
+  if ((on && !was_on) || (hold_backfill && !was_hold)) {
+    // Panel textures that already exist join on their next render-target
+    // transition: forget what the live scan has seen and reopen it.
+    auto& r = registry();
+    const WorkerRegistryLock lock(r);
+    rearm_live_backfill(r);
+  } else if (!hold_backfill && was_hold) {
+    auto& r = registry();
+    const WorkerRegistryLock lock(r);
+    maybe_stop_live_backfill(r);
+  }
 }
 bool panel_discovery() noexcept {
   return panel_discovery_on.load(std::memory_order_relaxed);
@@ -5714,7 +5787,7 @@ void discover_pfds(std::uint64_t now) noexcept {
           for (const auto& [native, item] : r.resources) {
             (void)native;
             if (item->id == id) {
-              live = item->alive && display_item(r, *item);
+              live = side_display_item(r, side, *item);
               if (live)
                 live_res = item.get();
               break;
