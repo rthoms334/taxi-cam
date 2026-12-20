@@ -232,6 +232,13 @@ inline bool load_discovered_layout(std::string_view key, profiles::DiscoveredLay
   return !folder.empty() &&
          (read_discovered_layout(folder + L"\\variant.ini", key, out) || read_discovered_layout(discovered_layout_path(key), key, out));
 }
+// True only when this exact variant has its own saved variant.ini layout,
+// ignoring the airplane family's shared layout.ini fallback.
+inline bool has_discovered_variant(std::string_view key) {
+  const auto folder = discovered_folder(key);
+  profiles::DiscoveredLayout layout;
+  return !folder.empty() && read_discovered_layout(folder + L"\\variant.ini", key, layout);
+}
 // Every set-up aircraft saved in profiles\discovered, by variant key, sorted.
 // Junctions and symbolic links are not followed.
 inline std::vector<std::string> saved_discovered_variants() {

@@ -607,6 +607,28 @@ void sibling_variant_matching() {
   require(best_sibling_variant("", {fnx_320_cfm}).empty(), "Empty target returns empty");
   require(best_sibling_variant("not-a-simobject-path", {fnx_320_cfm}).empty(), "Invalid target returns empty");
   require(best_sibling_variant(fnx_320_cfm, {}).empty(), "Empty saved list returns empty");
+
+  // has_discovered_variant checks only the variant's own variant.ini, ignoring
+  // the shared family layout.ini fallback.
+  select_fixture(L"has-discovered-variant");
+  Settings saved_sibling;
+  require(load_settings(saved_sibling, L"missing-installation", profiles::A380.id), "Load baseline defaults for sibling fixture");
+  saved_sibling.profile = profiles::DiscoveredProfileId;
+  profiles::DiscoveredLayout layout{};
+  std::strcpy(layout.key, fnx_320_cfm.c_str());
+  layout.sides = 2;
+  layout.padding = {0, 0, 0, 0};
+  std::strcpy(layout.textures[0], "VCockpit01");
+  std::strcpy(layout.textures[1], "VCockpit02");
+  layout.shapes[0] = {1024, 1024, 1};
+  layout.shapes[1] = {1024, 1024, 1};
+  saved_sibling.discovered = layout;
+  require(save_settings(saved_sibling), "Save discovered sibling and family layout.ini");
+  require(GetFileAttributesW(discovered_layout_path(fnx_321_iae).c_str()) != INVALID_FILE_ATTRIBUTES, "Family layout.ini exists");
+  profiles::DiscoveredLayout fallback{};
+  require(load_discovered_layout(fnx_321_iae, fallback), "load_discovered_layout still falls back to family layout.ini");
+  require(has_discovered_variant(fnx_320_cfm), "has_discovered_variant is true for saved sibling");
+  require(!has_discovered_variant(fnx_321_iae), "has_discovered_variant is false for unsaved sibling despite family layout.ini");
 }
 }  // namespace
 

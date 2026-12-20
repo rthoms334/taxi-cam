@@ -4238,25 +4238,28 @@ void service_lvar_bindings() {
     toggle_camera_from_hotkey(command.action);
   }
 }
-// Whether a layout is saved for this variant, checked again every 5 s so one
-// saved while the flight runs is found.
-struct SavedVariant {
+// Whether this exact variant has its own saved variant.ini (ignoring family
+// layout.ini), checked again every 5 s so one saved while the flight runs is
+// found.
+struct OwnSavedVariant {
   profiles::VariantKey key{};
   bool saved{};
   std::uint64_t checked_ms{};
-} saved_variant;
-bool saved_layout(const profiles::VariantKey& key, std::uint64_t now) {
-  if (key != saved_variant.key || now - saved_variant.checked_ms >= 5000) {
-    profiles::DiscoveredLayout layout;
-    saved_variant = {key, win::load_discovered_layout(key.data(), layout), now};
-  }
-  return saved_variant.saved;
+} own_saved_variant;
+bool has_own_saved_variant(const profiles::VariantKey& key, std::uint64_t now) {
+  if (key != own_saved_variant.key || now - own_saved_variant.checked_ms >= 5000)
+    own_saved_variant = {key, win::has_discovered_variant(key.data()), now};
+  return own_saved_variant.saved;
 }
 struct SiblingVariant {
   profiles::VariantKey key{};
   std::string source;
   std::uint64_t checked_ms{};
 } sibling_variant;
+void invalidate_variant_caches() noexcept {
+  own_saved_variant = {};
+  sibling_variant = {};
+}
 std::string family_sibling(const win::Status& sample) {
   if (!unsupported_aircraft(sample))
     return {};
@@ -4264,7 +4267,7 @@ std::string family_sibling(const win::Status& sample) {
   if (!target[0])
     return {};
   const auto now = GetTickCount64();
-  if (saved_layout(target, now))
+  if (has_own_saved_variant(target, now))
     return {};
   if (target != sibling_variant.key || now - sibling_variant.checked_ms >= 5000)
     sibling_variant = {target, win::find_sibling_variant(target.data()), now};
@@ -4300,8 +4303,9 @@ void auto_profile() {
   auto candidate = sample.detected_profile;
   if (!candidate || candidate == profiles::DiscoveredProfileId) {
     const std::string_view path(sample.aircraft_path, strnlen(sample.aircraft_path, sizeof(sample.aircraft_path)));
-    candidate =
-        sample.identity_sample_ms && profiles::variant_key(path, variant) && saved_layout(variant, now) ? profiles::DiscoveredProfileId : 0;
+    candidate = sample.identity_sample_ms && profiles::variant_key(path, variant) && has_own_saved_variant(variant, now)
+                    ? profiles::DiscoveredProfileId
+                    : 0;
   }
   const bool set_up = candidate == profiles::DiscoveredProfileId;
   const auto detected = profile_selection.observe(candidate, sample.identity_sample_ms, set_up ? variant_hash(variant) : 0);
@@ -5398,6 +5402,7 @@ bool store_aircraft_setup(const win::Status& sample, bool quiet) {
     InvalidateRect(window, nullptr, FALSE);
     return false;
   }
+  invalidate_variant_caches();
   // The cameras the user had on come back when positioning ends: only those
   // from before this setup's first save (later saves start from its previews).
   if (!setup.stored) {
@@ -5722,8 +5727,7 @@ void remove_setup_variant(HWND hwnd) {
     SetDlgItemTextW(hwnd, 803, tr(L"Could not remove it. Check access to your local settings folder."));
     return;
   }
-  saved_variant = {};  // Automatic selection must not find it in its cache.
-  sibling_variant = {};
+  invalidate_variant_caches();  // Automatic selection must not find it in its cache.
   // The aircraft in use is no longer set up: the default profile takes over
   // until it is set up again.
   win::Settings next;
@@ -5743,15 +5747,21 @@ bool apply_copied_variant(std::string_view source, std::string_view target) {
     return false;
   const auto s = draft();
   win::Settings next;
-  if (!win::copy_discovered_variant(source, target, installation, next))
+  const auto fail_copy = [&] {
+    notice = tr(L"Could not copy it. Check access to your local settings folder.");
+    InvalidateRect(window, nullptr, FALSE);
     return false;
+  };
+  if (!win::copy_discovered_variant(source, target, installation, next))
+    return fail_copy();
   next.enabled = s.enabled;
-  if (win::prepare_profile_selection(next, s, s.auto_profile != 0) && win::save_settings(next)) {
-    live_view.door_taken = false;
-    publish(next);
+  if (!win::prepare_profile_selection(next, s, s.auto_profile != 0) || !win::save_settings(next)) {
+    invalidate_variant_caches();
+    return fail_copy();
   }
-  saved_variant = {};
-  sibling_variant = {};
+  live_view.door_taken = false;
+  publish(next);
+  invalidate_variant_caches();
   const auto from = widen(std::string(profiles::variant_name(source)).c_str());
   const auto to = widen(std::string(profiles::variant_name(target)).c_str());
   notice = tr_format(L"{0} now starts from {1}'s setup and is selected.", {to, from});
@@ -5812,8 +5822,7 @@ void copy_setup_variant(HWND hwnd) {
     live_view.door_taken = false;
     publish(next);
   }
-  saved_variant = {};
-  sibling_variant = {};
+  invalidate_variant_caches();
   fill_saved_list(hwnd);
   SetDlgItemTextW(hwnd, 803, tr_format(L"{0} now starts from {1}'s setup and is selected.", {to, from}).c_str());
 }
@@ -6433,7 +6442,7 @@ bool guided_setup(const win::Status& sample) {
   const bool named = fresh_status(sample) && sample.identity_sample_ms && profiles::variant_key(path, variant);
   const std::uint64_t loaded = named ? std::max<std::uint64_t>(2, variant_hash(variant)) : 0;
   const auto now = GetTickCount64();
-  const bool without_setup = named && unsupported_aircraft(sample) && !saved_layout(variant, now);
+  const bool without_setup = named && unsupported_aircraft(sample) && !has_own_saved_variant(variant, now);
   if (!without_setup) {
     guided_candidate = 0;
   } else if (guided_candidate != loaded) {
@@ -7086,9 +7095,23 @@ void prompt_choose_displays() {
                open_step(0);
              });
 }
-// Once per session for a newly loaded variant without its own setup, offer to
-// copy the closest saved sibling from the same airplane family without stealing
-// focus from the simulator.
+// Guards the copy-sibling alert action against a target switch or a variant.ini
+// that was saved while the alert was on screen.
+bool apply_sibling_alert_copy(std::string_view source, std::string_view target_key) {
+  sibling_alert_for = 0;
+  win::Status latest;
+  {
+    const std::lock_guard lock(app_mutex);
+    latest = status;
+  }
+  const auto current_target = loaded_variant(latest);
+  if (!current_target[0] || !profiles::same_variant(current_target.data(), target_key) || win::has_discovered_variant(target_key))
+    return false;
+  return apply_copied_variant(source, target_key);
+}
+// Once per load of a variant without its own setup, offer to copy the closest
+// saved sibling from the same airplane family without stealing focus from the
+// simulator.
 void prompt_copy_sibling() {
   win::Status sample;
   {
@@ -7097,13 +7120,14 @@ void prompt_copy_sibling() {
   }
   const auto target = loaded_variant(sample);
   const auto hash = target[0] ? std::max<std::uint64_t>(2, variant_hash(target)) : 0;
-  if (sibling_alert_for && alert_view.window && (!unsupported_aircraft(sample) || hash != sibling_alert_for))
-    close_alert();
-  if (preview_ui || alert_view.window || !unsupported_aircraft(sample) || !target[0])
-    return;
   const auto now = GetTickCount64();
-  if (saved_layout(target, now) || guided_candidate != hash || now < guided_candidate_since ||
-      now - guided_candidate_since < GuidedHoldMs || sibling_prompted_for == hash)
+  const bool own_saved = target[0] && has_own_saved_variant(target, now);
+  if (sibling_alert_for && alert_view.window && (!unsupported_aircraft(sample) || hash != sibling_alert_for || own_saved))
+    close_alert();
+  if (preview_ui || alert_view.window || !unsupported_aircraft(sample) || !target[0] || own_saved)
+    return;
+  if (guided_candidate != hash || now < guided_candidate_since || now - guided_candidate_since < GuidedHoldMs ||
+      sibling_prompted_for == hash)
     return;
   const auto source = family_sibling(sample);
   if (source.empty())
@@ -7113,10 +7137,8 @@ void prompt_copy_sibling() {
   sibling_prompted_for = hash;
   show_alert(tr(L"Copy saved setup"),
              tr_format(L"{0} is not set up yet, but {1} from the same aircraft is. Copy its displays, cameras and guides?", {to, from}),
-             tr(L"Copy setup"), tr(L"Later"), [source, target_key = std::string(target.data())] {
-               sibling_alert_for = 0;
-               apply_copied_variant(source, target_key);
-             });
+             tr(L"Copy setup"), tr(L"Later"),
+             [source, target_key = std::string(target.data())] { apply_sibling_alert_copy(source, target_key); });
   if (alert_view.window)
     sibling_alert_for = hash;
 }

@@ -5,7 +5,7 @@
       "date": "2026-12-20",
       "features": [
         {
-          "title": "Copy a setup between liveries and variants",
+          "title": "Copy a setup between variants",
           "text": "When you load a new variant of an aircraft you already set up, Taxi Cam offers to copy your displays, cameras and guides from the closest saved variant in one click."
         }
       ]
