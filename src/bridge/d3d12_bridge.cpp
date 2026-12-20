@@ -1020,7 +1020,7 @@ bool backfill_resources_ready(const Registry& r) noexcept {
   if (!r.profile || panel_discovery_on.load(std::memory_order_relaxed))
     return false;
   if (r.profile->id == profiles::A359.id || r.profile->id == profiles::A35K.id)
-    return display_set_ready(r, 3, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1);
+    return display_set_ready(r, 6, DXGI_FORMAT_R8G8B8A8_UNORM, 5) || named_set_ready(r);
   if (r.profile->id == profiles::IniA380.id)
     return display_set_ready(r, 8, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1);
   if (r.profile->id == profiles::A380.id)

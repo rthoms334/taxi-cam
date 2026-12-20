@@ -392,7 +392,7 @@ void door_camera_persists() {
   for (const auto& [a350, door] :
        {std::pair{&profiles::A359, profiles::A350DoorMount}, std::pair{&profiles::A35K, profiles::A35KDoorMount}}) {
     require(load_settings(loaded, L"missing-installation", a350->id) && loaded.door_side == 2 &&
-                std::strcmp(loaded.display_override.textures[2], "@CTR") == 0 && loaded.display_override.areas[2].left == 11 &&
+                std::strcmp(loaded.display_override.textures[2], "@DU_A350#2/6") == 0 && loaded.display_override.areas[2].left == 11 &&
                 loaded.display_override.areas[2].top == 402 && loaded.display_override.areas[2].right == 671 &&
                 loaded.display_override.areas[2].bottom == 875 && loaded.mounts[3] == door && valid_settings(loaded),
             "Each A350 places its centre display, inside the system page only, for the door camera");

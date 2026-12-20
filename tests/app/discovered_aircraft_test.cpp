@@ -538,22 +538,22 @@ void camera_shapes() {
   const auto* kept = profiles::publish_override(&profiles::A359, panel);
   require(kept && kept->camera_panes == profiles::A359.camera_panes && kept->composition.ui_aspect == 1.f,
           "A display area of the profile's size keeps its cameras");
-  require(same(profiles::side_content_rect(*kept, 1, 1644, 1024), {854, 12, 1628, 763}), "Both displays keep their camera areas");
-  // A350 left area twice as wide: 1607 x 751 cameras area.
+  require(same(profiles::side_content_rect(*kept, 1, 1638, 1024), {851, 12, 1622, 763}), "Both displays keep their camera areas");
+  // A350 left area twice as wide: 1601 x 751 cameras area.
   profiles::DisplayOverride wide{};
-  wide.areas[0] = {0, 0, 1639, 763};
+  wide.areas[0] = {0, 0, 1633, 763};
   auto next = profiles::A359;
   profiles::apply_choices(next, profiles::A359, wide);
   const auto* shaped = profiles::publish_override(&profiles::A359, wide);
   require(shaped && shaped->camera_panes == next.camera_panes, "The bridge's preview of the choices is the published profile");
-  require(shaped->camera_panes[0] == std::array<std::int32_t, 2>{1607, 251} &&
-              shaped->camera_panes[1] == std::array<std::int32_t, 2>{1607, 496},
+  require(shaped->camera_panes[0] == std::array<std::int32_t, 2>{1601, 251} &&
+              shaped->camera_panes[1] == std::array<std::int32_t, 2>{1601, 496},
           "Cameras widen with the area, keeping their height");
   require(shaped->composition.ui_aspect > 2.07f && shaped->composition.ui_aspect < 2.08f, "Overlays are drawn narrower by the stretch");
-  require(same(profiles::side_content_rect(*shaped, 0, 1644, 1024), {16, 12, 1623, 763}), "The reshaped side fills its area");
-  require(same(profiles::side_content_rect(*shaped, 1, 1644, 1024), {854, 206, 1628, 568}),
+  require(same(profiles::side_content_rect(*shaped, 0, 1638, 1024), {16, 12, 1617, 763}), "The reshaped side fills its area");
+  require(same(profiles::side_content_rect(*shaped, 1, 1638, 1024), {851, 206, 1622, 568}),
           "The other display shows the wide picture at its shape, black above and below");
-  require(profiles::camera_candidate(1607, 251) && profiles::camera_candidate(1607, 496), "Cameras at the new shape are admitted");
+  require(profiles::camera_candidate(1601, 251) && profiles::camera_candidate(1601, 496), "Cameras at the new shape are admitted");
   profiles::publish_override(&profiles::A359, {});
   // A set-up aircraft's cameras take its panel's shape.
   profiles::DiscoveredProfile fenix{};

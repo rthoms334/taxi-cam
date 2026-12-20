@@ -2,12 +2,13 @@
 #include <memory>
 #include <thread>
 #include "../../src/bridge/d3d12_bridge.hpp"
+#include "../../src/profiles/catalog.hpp"
 #include "../support/graphics_fixture.hpp"
 
 using namespace taxi_camera::testing;
 namespace bridge = taxi_camera::standalone;
 namespace {
-constexpr unsigned Width = 1644, Height = 1024, Targets = 3, RenderWorkers = 2;
+constexpr unsigned Width = taxi_camera::profiles::A359.width, Height = taxi_camera::profiles::A359.height, Targets = 3, RenderWorkers = 2;
 std::atomic<bool> running{true}, failed{};
 std::array<std::atomic<std::uint64_t>, RenderWorkers> frames{};
 std::atomic<std::uint64_t> cpu_cycles{}, allocations{};
@@ -300,6 +301,12 @@ int main(int argc, char** argv) {
     while (GetTickCount64() - observation_begin < 1000 || frames[0] < after0 + 8 || frames[1] < after1 + 8) {
       require_live(!failed && GetTickCount64() - observation_begin < 10000, "Workers stopped after initialization");
       Sleep(1);
+    }
+    const auto inventory = bridge::pfd_inventory();
+    require_live(inventory.size() == Targets, "Expected all A350 5-mip UNORM display targets in inventory");
+    for (const auto& target : inventory) {
+      require_live(target.width == Width && target.height == Height && target.levels == 5 && target.format == DXGI_FORMAT_R8G8B8A8_UNORM,
+                   "Unexpected display target shape in inventory");
     }
     running = false;
     for (auto& thread : rendering)

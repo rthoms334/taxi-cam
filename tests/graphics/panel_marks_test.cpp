@@ -146,6 +146,49 @@ int main(int argc, char** argv) {
     std::printf("panel-marks corner-guard raw: %u checks passed\n", checks);
     return 0;
   }
+  if (argc == 7 && std::strcmp(argv[1], "--oversized") == 0) {
+    const unsigned w = static_cast<unsigned>(std::atoi(argv[5])), h = static_cast<unsigned>(std::atoi(argv[6]));
+    taxi_camera::mark_identity::Store store;
+    const char* single_panels[] = {"VCockpit01", "VCockpit02"};
+    for (int i = 0; i < 2; ++i) {
+      auto image = load_raw(argv[2 + i], w, h);
+      Mark found[4];
+      const auto count = find(image, found, 4);
+      require(count == 1, "JS stub A350 V2 single oversized gauge decodes unclipped");
+      require(std::strcmp(found[0].name.data(), single_panels[i]) == 0 && std::strcmp(found[0].gauge_name.data(), "DU_A350") == 0,
+              "JS stub A350 V2 single oversized gauge keeps panel and gauge name");
+      require(found[0].x == 0 && found[0].y == 0 && found[0].width == 1644 && found[0].height == 1024 && found[0].panel_width == w &&
+                  found[0].panel_height == h,
+              "JS stub A350 V2 single oversized gauge preserves reported gauge and panel dimensions");
+      require(found[0].left == 1600 + kCell && found[0].top == 2 * kCell,
+              "JS stub A350 V2 single oversized gauge lands at 1600,2 (cell origin 1602,4)");
+      store.read(720 - static_cast<unsigned>(i), found, count);
+    }
+    {
+      auto image = load_raw(argv[4], w, h);
+      Mark found[4];
+      const auto count = find(image, found, 4);
+      require(count == 2, "JS stub A350 V2 stacked oversized gauges decode both blocks");
+      const auto* du = named(found, count, "VCockpit03", 0);
+      const auto* crash = named(found, count, "VCockpit03", 1);
+      require(du && std::strcmp(du->gauge_name.data(), "DU_A350") == 0, "JS stub A350 V2 stacked DU_A350 decoded");
+      require(crash && std::strcmp(crash->gauge_name.data(), "ini-crash-report") == 0, "JS stub A350 V2 stacked ini-crash-report decoded");
+      require(du->x == 0 && du->y == 0 && du->width == 1644 && du->height == 1024 && du->panel_width == w && du->panel_height == h,
+              "JS stub A350 V2 DU_A350 preserves reported dimensions");
+      require(crash->x == 0 && crash->y == 0 && crash->width == 1644 && crash->height == 1024 && crash->panel_width == w &&
+                  crash->panel_height == h,
+              "JS stub A350 V2 ini-crash-report preserves reported dimensions");
+      require(du->left == 1600 + kCell && du->top == 2 * kCell && crash->left == 1562 + kCell && crash->top == 2 * kCell,
+              "JS stub A350 V2 stacked oversized blocks stay unclipped at 1600,2 and 1562,2");
+      store.read(718, found, count);
+    }
+    require(store.resolve("@DU_A350#0/3", nullptr, 0) == 720 && store.resolve("@DU_A350#1/3", nullptr, 0) == 719 &&
+                store.resolve("@DU_A350#2/3", nullptr, 0) == 718,
+            "JS stub A350 V2 oversized gauges resolve @DU_A350#0/3, @DU_A350#1/3 and @DU_A350#2/3");
+    require(store.resolve("@ini-crash-report", nullptr, 0) == 718, "JS stub A350 V2 VCockpit03 resolves single @ini-crash-report panel");
+    std::printf("panel-marks oversized raw: %u checks passed\n", checks);
+    return 0;
+  }
   // The JS helper's bytes and cells for the PMDG 777 captain's inboard DU
   // (node, taxi-cam-marks.js encodePayload/encodeCells, 2026-11-03).
   {
@@ -323,6 +366,50 @@ int main(int argc, char** argv) {
     draw_pair(619, "VCockpit04");
     require(store.resolve("@EFIS#0/2", nullptr, 0) == 620 && store.resolve("@EFIS#1/2", nullptr, 0) == 619,
             "stacked gauges keep EFIS panels routable");
+  }
+  // Oversized gauge on a smaller panel (iniBuilds A350 V2: panel 1638x1024,
+  // gauge 0,0,1644,1024 on VCockpit01/02/03, with ini-crash-report stacked on
+  // VCockpit03): blocks clamped to visible panel bounds decode unclipped and
+  // preserve reported gauge/panel dimensions.
+  {
+    taxi_camera::mark_identity::Store store;
+    const auto draw_single = [&](std::uint64_t id, const char* panel) {
+      auto image = page(1638, 1024, static_cast<unsigned>(id));
+      auto du = gauge(panel, "DU_A350", 0, 0, 0, 1644, 1024, 1638, 1024, kCell);
+      std::strcpy(du.info.data(), "c=1cd9");
+      const unsigned x0 = 1638 - block_width(du) - kCell;
+      draw(image, du, x0, kCell, kLevel);
+      Mark found[4];
+      const auto count = find(image, found, 4);
+      require(count == 1, "clamped A350 V2 single oversized gauge block is read");
+      const auto* f0 = named(found, count, panel, 0);
+      require(f0 && f0->width == 1644 && f0->panel_width == 1638, "oversized gauge keeps reported width and panel_width");
+      store.read(id, found, count);
+    };
+    draw_single(720, "VCockpit01");
+    draw_single(719, "VCockpit02");
+    {
+      auto image = page(1638, 1024, 718);
+      auto du = gauge("VCockpit03", "DU_A350", 0, 0, 0, 1644, 1024, 1638, 1024, kCell);
+      auto crash = gauge("VCockpit03", "ini-crash-report", 1, 0, 0, 1644, 1024, 1638, 1024, kCell);
+      std::strcpy(du.info.data(), "c=1cd9");
+      std::strcpy(crash.info.data(), "c=1cd9");
+      const unsigned w0 = block_width(du), w1 = block_width(crash);
+      const unsigned x0 = 1638 - w0 - kCell, x1 = x0 - w1 - kCell;
+      draw(image, du, x0, kCell, kLevel);
+      draw(image, crash, x1, kCell, kLevel);
+      Mark found[4];
+      const auto count = find(image, found, 4);
+      require(count == 2, "both clamped A350 V2 VCockpit03 oversized gauge blocks are read");
+      const auto* f0 = named(found, count, "VCockpit03", 0);
+      require(f0 && f0->width == 1644 && f0->panel_width == 1638, "oversized VCockpit03 gauge keeps reported width and panel_width");
+      store.read(718, found, count);
+    }
+    require(store.resolve("@DU_A350#0/3", nullptr, 0) == 720 && store.resolve("@DU_A350#1/3", nullptr, 0) == 719 &&
+                store.resolve("@DU_A350#2/3", nullptr, 0) == 718,
+            "clamped A350 V2 oversized gauges keep DU_A350 panels routable");
+    require(store.resolve("@ini-crash-report", nullptr, 0) == 718,
+            "clamped A350 V2 VCockpit03 keeps single ini-crash-report panel routable");
   }
   std::printf("panel-marks: %u checks passed\n", checks);
   return 0;

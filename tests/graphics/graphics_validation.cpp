@@ -477,7 +477,7 @@ void active_profile_switch_case(bool warp) {
   const auto render_displays = [&](UINT offset, unsigned mask) {
     win::set_target_mask(mask);
     const auto before_close = runtime::snapshot(key).stamps;
-    const UINT width = offset ? 1644 : 768;
+    const UINT width = offset ? 1638 : 768;
     for (UINT side = 0; side < 2; ++side)
       generator.record(list.get(), rtvs[offset + side + 2], width, 1024, false, 0, 0);
     list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
@@ -523,7 +523,7 @@ void active_profile_switch_case(bool warp) {
     constexpr UINT TextLeft = (768 - TextWidth) / 2, TextTop = (763 - TextHeight) / 2;
     UINT text_pixels = 0;
     for (UINT side = 0; side < 2; ++side) {
-      const UINT left = a350 && side ? 838u : 0u, width = a350 ? 806u : 768u;
+      const UINT left = a350 && side ? 835u : 0u, width = a350 ? 803u : 768u;
       const auto row_pitch = footprints[offset + side].Footprint.RowPitch;
       for (UINT y = 12; y < 763; ++y)
         for (UINT x = left + 16; x < left + width - 16; ++x) {
@@ -554,7 +554,8 @@ void active_profile_switch_case(bool warp) {
     }
     win::set_aircraft_profile(profile.id);
     runtime::set_composition(key, profile.composition);
-    require(win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{}, "Active profile change clears all previous PFD routes");
+    require(win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{},
+            "Active profile change clears all previous PFD routes");
     if (phase)
       require(!win::assign_targets(old_routes[0], old_routes[1]), "Other-profile PFD routes cannot be reused");
     const auto inventory = win::pfd_inventory();
@@ -619,7 +620,7 @@ void active_profile_switch_case(bool warp) {
     }
     UINT nose_pixels = 0, tail_pixels = 0;
     for (UINT side = 0; side < 2; ++side) {
-      const UINT left = a350 && side ? 838u : 0u, width = a350 ? 806u : 768u;
+      const UINT left = a350 && side ? 835u : 0u, width = a350 ? 803u : 768u;
       const auto row_pitch = footprints[offset + side].Footprint.RowPitch;
       for (UINT y = 0; y < 1024; ++y)
         for (UINT x = 0; x < profile.width; ++x) {
@@ -693,15 +694,19 @@ void textured_gray_fallback(ID3D12Device* device,
   win::set_target_mask(0);
   win::set_aircraft_profile(profile.id);
   Reference<ID3D12Resource> target, sampled, tint, readback;
+  std::vector<std::uint64_t> before_ids;
+  for (const auto& c : win::pfd_inventory())
+    before_ids.push_back(c.id);
+  const UINT target_mips = profile.mips ? profile.mips : 4;
   auto target_desc = texture_description(profile.width, profile.height, DXGI_FORMAT_R8G8B8A8_TYPELESS);
-  target_desc.MipLevels = 4;
+  target_desc.MipLevels = target_mips;
   create_texture(device, target_desc, target.put());
   auto source_desc = texture_description(16, 16, DXGI_FORMAT_R8G8B8A8_TYPELESS);
   source_desc.MipLevels = 4;
   create_texture(device, source_desc, sampled.put());
   std::uint64_t target_id = 0;
   for (const auto& c : win::pfd_inventory())
-    if (c.levels == 4)
+    if (c.levels == target_mips && std::find(before_ids.begin(), before_ids.end(), c.id) == before_ids.end())
       target_id = c.id;
   require(target_id && win::assign_targets(target_id, other_id), "Select typeless multi-mip gray fixture PFD");
   Reference<ID3D12DescriptorHeap> rtvs, srvs, samplers;
@@ -879,7 +884,7 @@ void textured_gray_fallback(ID3D12Device* device,
             for (UINT y = 0; y < fp.Footprint.Height; ++y)
               for (UINT x = 0; x < fp.Footprint.Width; ++x) {
                 const SIZE_T offset = fp.Offset + SIZE_T{y} * fp.Footprint.RowPitch + 4 * x;
-                const bool inside = !level && x < 806 && y < 763;
+                const bool inside = !level && x < 803 && y < 763;
                 if (on && !inside) {
                   require(std::memcmp(actual + offset, baseline.data() + offset, 4) == 0,
                           "Native textured gray/alpha pixels, gutter, trim or lower mip changed after shader fallback");
@@ -1115,7 +1120,8 @@ void native_case(bool warp,
   require(win::assign_targets(first, second), "Explicit PFD pair");
   require(!win::assign_targets(inventory[0].id, inventory[0].id), "Reject duplicate PFD identity");
   win::set_aircraft_profile(profile.id);
-  require(win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{}, "Same-aircraft session clears old display bindings");
+  require(win::target_ids() == std::array<std::uint64_t, taxi_camera::MaxDisplaySides>{},
+          "Same-aircraft session clears old display bindings");
   require(win::pfd_inventory().size() == display_count, "Same-aircraft session preserves live resource incarnations");
   require(win::assign_targets(first, second), "Same-aircraft session reacquires existing displays");
   win::set_aircraft_profile(a350 ? taxi_camera::profiles::A380.id : taxi_camera::profiles::A359.id);
@@ -1350,7 +1356,7 @@ void native_case(bool warp,
           if (!on)
             off_image.assign(image, image + bytes);
           else {
-            const UINT left = a350 && side ? 838 : 0, width = a350 ? 806 : 768;
+            const UINT left = a350 && side ? 835 : 0, width = a350 ? 803 : 768;
             for (UINT y = 0; y < 1024; ++y)
               for (UINT x = 0; x < display_width; ++x) {
                 const auto* pixel = image + SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
@@ -1569,7 +1575,7 @@ void native_case(bool warp,
         off_image.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + bytes);
       if (on) {
         const auto* image = static_cast<unsigned char*>(data);
-        const UINT width = a350 ? 806 : 768;
+        const UINT width = a350 ? 803 : 768;
         for (UINT y = 0; y < 1024; ++y)
           for (UINT x = 0; x < display_width; ++x) {
             const auto* pixel = image + SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
@@ -1644,7 +1650,7 @@ void native_case(bool warp,
     generator.record(list.get(), rtvs[2 + side], display_width, 1024, false, 0, 0);
     if (a350) {
       const float grey[]{0.25f, 0.25f, 0.25f, 1};
-      const D3D12_RECT gutter{806, 0, 838, 763};
+      const D3D12_RECT gutter{803, 0, 835, 763};
       list->ClearRenderTargetView(rtvs[2 + side], grey, 1, &gutter);
     }
   }
@@ -1760,8 +1766,8 @@ void native_case(bool warp,
         const auto* pixel = data + SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
         // Expected bounds are independent of the production profile helper.
         // The outer rectangle still excludes the A35032px grey gutter and ND.
-        const UINT outer_left = a350 && side ? 838u : 0u;
-        const UINT outer_width = a350 ? 806u : 768u;
+        const UINT outer_left = a350 && side ? 835u : 0u;
+        const UINT outer_width = a350 ? 803u : 768u;
         const UINT inner_left = outer_left + 16, inner_width = outer_width - 32;
         constexpr UINT inner_top = 12, inner_height = 751;
         const bool outer = x >= outer_left && x < outer_left + outer_width && y < 763;
@@ -1773,7 +1779,7 @@ void native_case(bool warp,
           ++border_pixels;
         }
         if (a350 && !outer && y < 763) {
-          if (x >= 806 && x < 838)
+          if (x >= 803 && x < 835)
             require(pixel[0] >= 63 && pixel[0] <= 65 && pixel[1] >= 63 && pixel[1] <= 65 && pixel[2] >= 63 && pixel[2] <= 65,
                     "A350 central grey separator preserved on both sides");
           else
@@ -1835,7 +1841,7 @@ void native_case(bool warp,
         }
         ++pixels;
       }
-    require(border_pixels == (a350 ? 33704u : 33248u), "Exact black border coverage on each PFD");
+    require(border_pixels == (a350 ? 33668u : 33248u), "Exact black border coverage on each PFD");
     require(gs_padding_pixels && gs_label_pixels && guide_pixels && square_corner_mask == 15 && (!a350 || tail_guide_pixels >= 2),
             "Inset GS/guide pixel checks were not exercised");
     const D3D12_RANGE none{0, 0};
@@ -1877,7 +1883,7 @@ void native_case(bool warp,
   const D3D12_RANGE cross_range{0, static_cast<SIZE_T>(bytes)}, cross_none{};
   check(readbacks[0]->Map(0, &cross_range, &cross_pixels), "Cross-recording pixels");
   for (UINT y = 0; y < 763; ++y)
-    for (UINT x = 0; x < (a350 ? 806u : 768u); ++x) {
+    for (UINT x = 0; x < (a350 ? 803u : 768u); ++x) {
       const auto offset = SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
       require(std::memcmp(static_cast<const unsigned char*>(cross_pixels) + offset, reference_patch.data() + offset, 4) == 0,
               "Cross-recording selected rectangle matches independent verified patch");
@@ -2037,10 +2043,10 @@ void native_case(bool warp,
         const auto offset = SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
         const auto* actual = static_cast<const unsigned char*>(mapped) + offset;
         const auto* ref = reference_patch.data() + offset;
-        const bool inside = x < (a350 ? 806u : 768u) && y < 763;
+        const bool inside = x < (a350 ? 803u : 768u) && y < 763;
         bool overlay = false;
-        if (inside && x >= 16 && x < 790 && y >= 12) {
-          const double wx = (x - 16 + .5) * 768 / 774, wy = (y - 12 + .5) * 763 / 751;
+        if (inside && x >= 16 && x < 787 && y >= 12) {
+          const double wx = (x - 16 + .5) * 768 / 771, wy = (y - 12 + .5) * 763 / 751;
           overlay = wx >= 17 && wx < 127 && wy >= 13 && wy < 47;
         }
         // Count only codes whose encoded value differs by more than the
@@ -2383,7 +2389,7 @@ void native_case(bool warp,
     generator.record(list.get(), rtvs[side + 2], display_width, 1024, false, 0, 0);
     if (a350) {
       const float grey[]{.25f, .25f, .25f, 1};
-      const D3D12_RECT gutter{806, 0, 838, 763};
+      const D3D12_RECT gutter{803, 0, 835, 763};
       list->ClearRenderTargetView(rtvs[side + 2], grey, 1, &gutter);
     }
   }
@@ -2424,7 +2430,7 @@ void native_case(bool warp,
     const D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)}, none{};
     check(readbacks[side]->Map(0, &range, &mapped), "Map live guide adjustment pixels");
     const auto* data = static_cast<const unsigned char*>(mapped);
-    const UINT left = a350 && side ? 838u : 0u, width = a350 ? 806u : 768u, inner_left = left + 16, inner_width = width - 32;
+    const UINT left = a350 && side ? 835u : 0u, width = a350 ? 803u : 768u, inner_left = left + 16, inner_width = width - 32;
     unsigned new_mask = 0, old_mask = 0, preserved_gs_pixels = 0;
     for (UINT y = 0; y < 1024; ++y)
       for (UINT x = 0; x < display_width; ++x) {
@@ -2434,7 +2440,7 @@ void native_case(bool warp,
         if (outer && !inner)
           require(pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255, "Live guide edit preserves the black camera border");
         if (!outer) {
-          if (a350 && y < 763 && x >= 806 && x < 838)
+          if (a350 && y < 763 && x >= 803 && x < 835)
             require(pixel[0] >= 63 && pixel[0] <= 65 && pixel[1] >= 63 && pixel[1] <= 65 && pixel[2] >= 63 && pixel[2] <= 65,
                     "Live guide edit preserves the A350 grey gutter");
           else
@@ -2513,7 +2519,7 @@ void native_case(bool warp,
     list->SetGraphicsRootSignature(cleared.root.get());
     const UINT constants[]{64, 64, 0, 0};
     list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
-    const float origin = a350 && side ? 838.f : 0.f;
+    const float origin = a350 && side ? 835.f : 0.f;
     const D3D12_VIEWPORT viewport{origin, 0, 1, 1, 0, 1};
     const D3D12_RECT scissor{static_cast<LONG>(origin), 0, static_cast<LONG>(origin) + 1, 1};
     list->RSSetViewports(1, &viewport);
@@ -2548,7 +2554,7 @@ void native_case(bool warp,
     void* mapped{};
     const D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)}, none{};
     check(readbacks[side]->Map(0, &range, &mapped), "Calibration pixels");
-    const UINT left = a350 && side ? 838u : 0u, width = a350 ? 806u : 768u;
+    const UINT left = a350 && side ? 835u : 0u, width = a350 ? 803u : 768u;
     for (UINT y = 0; y < 1024; ++y)
       for (UINT x = 0; x < display_width; ++x) {
         const auto* pixel = static_cast<unsigned char*>(mapped) + SIZE_T{y} * footprint.Footprint.RowPitch + 4 * x;
