@@ -282,6 +282,8 @@ int main() {
   assert(!profiles::detect_aircraft("A359", "D:/Community/other-a350/aircraft.cfg"));
   assert(!profiles::detect_aircraft("A359", "D:/Community/not-inibuilds-aircraft-a350/aircraft.cfg"));
   assert(!profiles::detect_aircraft("A359", "D:/Community/inibuilds-aircraft-a350-copy/aircraft.cfg"));
+  // A vendor-free airplane folder path must not guess iniBuilds A350 without a vendor marker.
+  assert(!profiles::detect_aircraft("A359", "SimObjects/Airplanes/A350/presets/OtherVendor/A350-900/config/aircraft.cfg"));
   constexpr auto ini_a380_path = "SimObjects/Airplanes/inibuilds-a380/presets/inibuilds/a380-800_rr_basic/config/aircraft.CFG";
   assert(profiles::detect_aircraft("Airbus", ini_a380_path) == profiles::IniA380.id);
   assert(profiles::detect_aircraft("AIRBUS", "SimObjects\\Airplanes\\INIBUILDS-A380\\presets\\iniBuilds\\other\\aircraft.cfg") ==

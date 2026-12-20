@@ -491,6 +491,25 @@ void ui_checks() {
   toggle_camera_from_hotkey(1);
   require(current.manual_mask == 2 && current.aircraft_session_epoch == 11 && current.follow_taxi && current.taxi_selected_mask == 2,
           "A shortcut synchronizes a new flight before setting its session-scoped request");
+  const auto saved_status = status;
+  status.heartbeat = GetTickCount64();
+  status.taxi_buttons_sample_ms = status.heartbeat;
+  status.active_profile = 2;
+  status.detected_profile = profiles::DiscoveredProfileId;
+  toggle_camera_from_hotkey(0);
+  require(notice == L"The selected profile does not match the loaded aircraft.",
+          "Hotkey notice reports a profile mismatch when another nonzero profile is detected");
+  status.detected_profile = 0;
+  toggle_camera_from_hotkey(0);
+  require(notice == L"Waiting for current aircraft TAXI-button state. Try the shortcut again when connected.",
+          "Hotkey notice keeps TAXI-button wording when no profile is detected");
+  status.detected_profile = profiles::DiscoveredProfileId;
+  status.heartbeat = GetTickCount64() - 3001;
+  status.taxi_buttons_sample_ms = status.heartbeat;
+  toggle_camera_from_hotkey(0);
+  require(notice == L"Waiting for current aircraft TAXI-button state. Try the shortcut again when connected.",
+          "Hotkey notice keeps TAXI-button wording when status heartbeat is stale");
+  status = saved_status;
 }
 void press(win::CameraButton button) {
   camera_button_event({button, true});
