@@ -8,6 +8,7 @@
 #include "../../src/app/companion.cpp"
 #undef wWinMain
 #include <cstdio>
+#include <filesystem>
 #include <stdexcept>
 
 namespace {
@@ -521,6 +522,107 @@ void autosave_setup_tests() {
   RemoveDirectoryW((win::settings_override + L"\\profiles\\discovered").c_str());
 }
 }  // namespace
+void sibling_copy_offer_tests() {
+  const std::string sibling_key = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_CFM_SL";
+  const std::string target_key = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_321_IAE_WF";
+  const std::string target_cfg = "SimObjects\\Airplanes\\FNX_32X\\presets\\fnx\\FNX_321_IAE_WF\\config\\aircraft.CFG";
+  const auto saved_current = current;
+  const auto saved_status = status;
+  const auto saved_notice = notice;
+  const auto saved_page = page;
+  const auto saved_dirty = dirty;
+  const auto saved_selection = profile_selection;
+
+  invalidate_variant_caches();
+  profiles::DiscoveredLayout layout{};
+  std::strcpy(layout.key, sibling_key.c_str());
+  layout.sides = 2;
+  layout.padding = {0, 0, 0, 0};
+  std::strcpy(layout.textures[0], "$PFD_CAPT");
+  std::strcpy(layout.textures[1], "$PFD_FO");
+  layout.shapes[0] = {768, 768, 5};
+  layout.shapes[1] = {768, 768, 5};
+
+  win::Settings sibling_settings;
+  sibling_settings.profile = profiles::DiscoveredProfileId;
+  sibling_settings.discovered = layout;
+  sibling_settings.mounts = profiles::DiscoveredMounts;
+  sibling_settings.mounts[0] = {1.25, 2.5, 3.75, -12.5, 4.25, 0.75};
+  require(win::save_settings(sibling_settings), "Save sibling variant.ini and family layout.ini");
+  require(GetFileAttributesW(win::discovered_layout_path(target_key).c_str()) != INVALID_FILE_ATTRIBUTES,
+          "Family layout.ini created by sibling save");
+  require(!win::has_discovered_variant(target_key), "Target variant has no variant.ini yet");
+
+  current = {};
+  current.profile = profiles::A359.id;
+  current.auto_profile = 1;
+  current.mounts = profiles::A359.mounts;
+  dirty = false;
+  profile_selection = {};
+  page = OverviewPage;
+  status = {};
+  status.heartbeat = GetTickCount64();
+  status.graphics_ready = 1;
+  status.panel_discovery = 1;
+  status.detected_profile = 0;
+  status.identity_sample_ms = status.heartbeat;
+  std::strcpy(status.aircraft_path, target_cfg.c_str());
+  invalidate_variant_caches();
+
+  // auto_profile must not auto-create target variant.ini from family layout.ini.
+  // Call twice with advancing identity samples because the first observe() never switches.
+  auto_profile();
+  status.heartbeat = GetTickCount64();
+  status.identity_sample_ms = status.heartbeat + 1;
+  auto_profile();
+  require(!win::has_discovered_variant(target_key) && current.profile == profiles::A359.id,
+          "auto_profile does not auto-create target variant.ini from family layout.ini");
+  require(family_sibling(status) == sibling_key, "family_sibling finds saved FNX_320_CFM_SL for FNX_321_IAE_WF");
+  require(home_action(status) == 3, "home_action offers Copy setup (3) when sibling exists");
+
+  // Failed copy sets error notice rather than leaving a prior "Saved." notice.
+  notice = L"Saved.";
+  require(!apply_copied_variant("SimObjects/Airplanes/FNX_32X/presets/fnx/MISSING", target_key), "Copying missing source fails cleanly");
+  require(notice == tr(L"Could not copy it. Check access to your local settings folder."),
+          "Failed apply_copied_variant sets copy failure notice");
+
+  // Successful copy writes target variant.ini and clears the Copy setup offer.
+  require(apply_copied_variant(sibling_key, target_key), "apply_copied_variant copies sibling onto target");
+  require(win::has_discovered_variant(target_key), "Copied target now has its own variant.ini");
+  win::Settings loaded_target;
+  require(win::load_settings(loaded_target, L"", profiles::DiscoveredProfileId, target_key) &&
+              loaded_target.mounts[0] == sibling_settings.mounts[0],
+          "Copied target preserves sibling camera mounts");
+  require(home_action(status) != 3, "home_action no longer offers Copy setup after target is saved");
+
+  // A stale alert callback must not overwrite a variant.ini saved since the alert opened.
+  profiles::DiscoveredLayout own_layout = layout;
+  std::strcpy(own_layout.key, target_key.c_str());
+  own_layout.shapes[0] = {512, 512, 5};
+  loaded_target.discovered = own_layout;
+  loaded_target.mounts[0] = {-2.0, 1.5, 4.0, -8.0, 0.0, 0.9};
+  require(win::save_settings(loaded_target), "Overwrite target variant.ini with distinct user setup");
+  invalidate_variant_caches();
+  alert_view.window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+  sibling_alert_for = 42;
+  require(alert_view.window && !apply_sibling_alert_copy(sibling_key, target_key) && !alert_view.window && !sibling_alert_for,
+          "Stale alert copy closes open sibling alert and refuses to overwrite existing variant.ini");
+  win::Settings kept_target;
+  require(win::load_settings(kept_target, L"", profiles::DiscoveredProfileId, target_key) &&
+              kept_target.mounts[0] == loaded_target.mounts[0] && kept_target.discovered.shapes[0].width == 512,
+          "Existing target variant.ini remains untouched after stale alert copy");
+
+  // Clean up discovered fixture tree so the test harness removes settings_override cleanly.
+  std::error_code ec;
+  std::filesystem::remove_all(win::settings_override + L"\\profiles\\discovered", ec);
+  invalidate_variant_caches();
+  current = saved_current;
+  status = saved_status;
+  notice = saved_notice;
+  page = saved_page;
+  dirty = saved_dirty;
+  profile_selection = saved_selection;
+}
 // The redesign's own controls: Picture's brightness sliders, Options'
 // switches, and the tray flyout's rows. Everything is put back for the cases
 // after it.
@@ -903,6 +1005,7 @@ int main() {
     setup_step_tests();
     door_hold_save_tests();
     autosave_setup_tests();
+    sibling_copy_offer_tests();
     DestroyWindow(window);
     for (const auto* profile : profiles::Catalog) {
       win::Settings saved;

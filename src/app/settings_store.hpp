@@ -232,6 +232,13 @@ inline bool load_discovered_layout(std::string_view key, profiles::DiscoveredLay
   return !folder.empty() &&
          (read_discovered_layout(folder + L"\\variant.ini", key, out) || read_discovered_layout(discovered_layout_path(key), key, out));
 }
+// True only when this exact variant has its own saved variant.ini layout,
+// ignoring the airplane family's shared layout.ini fallback.
+inline bool has_discovered_variant(std::string_view key) {
+  const auto folder = discovered_folder(key);
+  profiles::DiscoveredLayout layout;
+  return !folder.empty() && read_discovered_layout(folder + L"\\variant.ini", key, layout);
+}
 // Every set-up aircraft saved in profiles\discovered, by variant key, sorted.
 // Junctions and symbolic links are not followed.
 inline std::vector<std::string> saved_discovered_variants() {
@@ -267,6 +274,43 @@ inline std::vector<std::string> saved_discovered_variants() {
   std::sort(keys.begin(), keys.end());
   return keys;
 }
+// Returns the closest saved variant in the same airplane family (excluding
+// target itself), preferring the longest case-insensitive common prefix of the
+// variant name, then shortest name length, then lexicographical order.
+inline std::string best_sibling_variant(std::string_view target, const std::vector<std::string>& saved) {
+  profiles::VariantKey own{};
+  if (!profiles::variant_key(target, own))
+    return {};
+  const std::string_view canonical(own.data());
+  const auto family = profiles::variant_family(canonical);
+  const auto target_name = profiles::variant_name(canonical);
+  std::string best;
+  std::size_t best_prefix = 0, best_len = 0;
+  for (const auto& candidate : saved) {
+    profiles::VariantKey cand_key{};
+    if (!profiles::variant_key(candidate, cand_key) || profiles::same_variant(canonical, candidate))
+      continue;
+    const std::string_view cand_canonical(cand_key.data());
+    if (!profiles::variant_detail::same_text(profiles::variant_family(cand_canonical), family))
+      continue;
+    const auto cand_name = profiles::variant_name(cand_canonical);
+    const auto limit = std::min(target_name.size(), cand_name.size());
+    std::size_t prefix = 0;
+    while (prefix < limit && profiles::variant_detail::fold(target_name[prefix]) == profiles::variant_detail::fold(cand_name[prefix]))
+      ++prefix;
+    const auto name_len = cand_name.size();
+    if (best.empty() || prefix > best_prefix || (prefix == best_prefix && name_len < best_len) ||
+        (prefix == best_prefix && name_len == best_len && candidate < best)) {
+      best = candidate;
+      best_prefix = prefix;
+      best_len = name_len;
+    }
+  }
+  return best;
+}
+inline std::string find_sibling_variant(std::string_view target) {
+  return best_sibling_variant(target, saved_discovered_variants());
+}
 // Deletes a set-up aircraft's settings: its variant.ini, the folders left
 // empty, and its airplane folder's layout.ini with the folder's last variant.
 inline bool remove_discovered_variant(std::string_view key) {
@@ -297,7 +341,8 @@ inline bool save_settings(const Settings& s, bool select = true);
 // the copy, saved and ready to select.
 inline bool copy_discovered_variant(std::string_view source, std::string_view target, const std::wstring& installation, Settings& out) {
   profiles::VariantKey own{};
-  if (!profiles::variant_key(target, own) || std::string_view(own.data()) != target || target.size() >= profiles::MaxVariantKey)
+  if (!has_discovered_variant(source) || !profiles::variant_key(target, own) || std::string_view(own.data()) != target ||
+      target.size() >= profiles::MaxVariantKey)
     return false;
   Settings copy;
   if (!load_settings(copy, installation, profiles::DiscoveredProfileId, source, nullptr))
@@ -787,7 +832,9 @@ inline bool save_settings(const Settings& s, bool select) {
   if (!write(path, std::wstring(text, static_cast<std::size_t>(count)) + std::wstring(right, static_cast<std::size_t>(right_count)) +
                        displays + door + bindings + layout))
     return false;
-  // The airplane folder's latest layout lets its other presets start from it.
+  // Keep the airplane folder's latest layout. Auto aircraft waits for each
+  // variant's own variant.ini and offers to copy the closest saved sibling
+  // instead of creating a default-mount setup automatically.
   const auto family = discovered ? discovered_layout_path(s.discovered.key) : std::wstring{};
   if (discovered && (family.empty() || !prepare_settings_file(family) || !write(family, layout)))
     return false;

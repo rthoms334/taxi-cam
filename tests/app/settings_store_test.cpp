@@ -575,6 +575,61 @@ void legacy_import_preserves_original() {
   require(contents(local + L"\\380 Taxi Cam\\settings.ini") == original_selection, "Legacy global settings remain untouched");
   require(ini(imported_path, L"future_section", L"unrelated") == L"keep section value", "Legacy unknown preferences survive import");
 }
+
+void sibling_variant_matching() {
+  const std::string fnx_320_cfm = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_CFM_SL";
+  const std::string fnx_320_iae = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_IAE_SL";
+  const std::string fnx_321_iae = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_321_IAE_WF";
+  const std::string fnx_321_cfm_sc = "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_321_CFM_SL_SC";
+  const std::string pmdg_738 = "SimObjects/Airplanes/PMDG_738/presets/pmdg/738_BW";
+
+  // Single sibling in the same airplane family.
+  require(best_sibling_variant(fnx_320_iae, {fnx_320_cfm}) == fnx_320_cfm, "Picks the sole saved sibling in the same family");
+  // Subtype prefix beats shorter/different fuselage length.
+  require(best_sibling_variant(fnx_321_cfm_sc, {fnx_320_iae, fnx_321_iae}) == fnx_321_iae,
+          "Prefers longest common prefix (FNX_321_* over FNX_320_*)");
+  // Tie on prefix length prefers shortest variant name, then lexicographical order.
+  require(best_sibling_variant(
+              "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_319_CFM",
+              {"SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_CFM_SL", "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_321_WF",
+               "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_WF"}) == "SimObjects/Airplanes/FNX_32X/presets/fnx/FNX_320_WF",
+          "Breaks prefix ties by shortest name then lexicographical order");
+  // Case-insensitive family and prefix matching.
+  require(best_sibling_variant("simobjects/airplanes/fnx_32x/presets/fnx/fnx_321_cfm_wf", {fnx_320_cfm, fnx_321_iae}) == fnx_321_iae,
+          "Matches family and prefix case-insensitively");
+  // Excludes target itself (even with different case or full aircraft.CFG path).
+  require(best_sibling_variant(fnx_320_cfm, {fnx_320_cfm}).empty(), "Excludes target itself");
+  require(best_sibling_variant("SimObjects\\Airplanes\\fnx_32x\\presets\\fnx\\fnx_320_cfm_sl\\config\\aircraft.CFG", {fnx_320_cfm}).empty(),
+          "Excludes target when matched via full aircraft.CFG path and different case");
+  // Excludes variants from a different airplane family.
+  require(best_sibling_variant(fnx_320_cfm, {pmdg_738}).empty(), "Ignores saved variants from a different airplane family");
+  // Empty and invalid targets return empty.
+  require(best_sibling_variant("", {fnx_320_cfm}).empty(), "Empty target returns empty");
+  require(best_sibling_variant("not-a-simobject-path", {fnx_320_cfm}).empty(), "Invalid target returns empty");
+  require(best_sibling_variant(fnx_320_cfm, {}).empty(), "Empty saved list returns empty");
+
+  // has_discovered_variant checks only the variant's own variant.ini, ignoring
+  // the shared family layout.ini fallback.
+  select_fixture(L"has-discovered-variant");
+  Settings saved_sibling;
+  saved_sibling.profile = profiles::DiscoveredProfileId;
+  saved_sibling.mounts = profiles::DiscoveredMounts;
+  profiles::DiscoveredLayout layout{};
+  std::strcpy(layout.key, fnx_320_cfm.c_str());
+  layout.sides = 2;
+  layout.padding = {0, 0, 0, 0};
+  std::strcpy(layout.textures[0], "$PFD_CAPT");
+  std::strcpy(layout.textures[1], "$PFD_FO");
+  layout.shapes[0] = {768, 768, 5};
+  layout.shapes[1] = {768, 768, 5};
+  saved_sibling.discovered = layout;
+  require(save_settings(saved_sibling), "Save discovered sibling and family layout.ini");
+  require(GetFileAttributesW(discovered_layout_path(fnx_321_iae).c_str()) != INVALID_FILE_ATTRIBUTES, "Family layout.ini exists");
+  profiles::DiscoveredLayout fallback{};
+  require(load_discovered_layout(fnx_321_iae, fallback), "load_discovered_layout still falls back to family layout.ini");
+  require(has_discovered_variant(fnx_320_cfm), "has_discovered_variant is true for saved sibling");
+  require(!has_discovered_variant(fnx_321_iae), "has_discovered_variant is false for unsaved sibling despite family layout.ini");
+}
 }  // namespace
 
 int main() {
@@ -599,6 +654,7 @@ int main() {
     built_in_resets();
     rejected_preferences_are_left_unchanged();
     legacy_import_preserves_original();
+    sibling_variant_matching();
     settings_override.clear();
     std::printf("PASS: %u settings store checks (CPU/file fixtures only).\n", checks);
     return 0;

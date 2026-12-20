@@ -3,6 +3,12 @@
     {
       "version": "1.4.4",
       "date": "2026-12-20",
+      "features": [
+        {
+          "title": "Copy a setup between variants",
+          "text": "When you load a new variant of an aircraft you already set up, Taxi Cam no longer creates a default setup automatically from the shared folder layout. Instead it offers to copy your displays, cameras and guides from the closest saved variant in one click, or let you set it up yourself."
+        }
+      ],
       "fixes": [
         "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area.",
         "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable.",
