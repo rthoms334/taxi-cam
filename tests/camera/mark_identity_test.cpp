@@ -305,6 +305,25 @@ int main() {
   require(mark_retry_delay_ms(0, false) == MarkRetryMs && mark_retry_delay_ms(1, false) == MarkRetryMs,
           "outside a recent show, probes always use MarkRetryMs");
 
+  // Side-scoped missing-display hold: only a lost previously-routed side is
+  // held up to HoldMs, unrelated losses never suppress an unfound side, and
+  // routing or reset clears the hold.
+  LostDisplayHold sides;
+  require(!sides.active(0, 1000) && !sides.active(1, 1000) && !sides.active(2, 1000), "no side held initially");
+  sides.lost_side(1, 10000);
+  require(sides.active(1, 10000) && sides.active(1, 10000 + hold - 1), "lost routed side held for HoldMs");
+  require(!sides.active(0, 10000) && !sides.active(2, 10000), "other unfound sides are never suppressed");
+  require(!sides.active(1, 10000 + hold), "hold expires after HoldMs");
+  sides.lost_side(0, 20000);
+  require(sides.active(0, 20000), "re-armed on subsequent loss");
+  sides.routed(0);
+  require(!sides.active(0, 20000), "routed() clears hold immediately");
+  sides.lost_side(2, 30000);
+  sides.lost_side(MaxDisplaySides, 30000);  // Out-of-range side is safely ignored.
+  require(sides.active(2, 30000) && !sides.active(MaxDisplaySides, 30000), "bounds checked");
+  sides.reset();
+  require(!sides.active(2, 30000), "reset() clears every side");
+
   std::printf("mark-identity: %u checks passed\n", checks);
   return 0;
 }

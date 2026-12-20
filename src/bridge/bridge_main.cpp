@@ -894,6 +894,7 @@ DWORD run_impl() {
       bool read{};
       unsigned panel{};         // Once read: its panel's number, 0 when its marks give none.
       bool empty{};             // A picture of it came back without a mark.
+      bool fast_retry{};        // Eligible for MarkAskRetryMs on the first two retries after a show.
       std::uint64_t seen_ms{};  // When the scan first listed the texture.
       // Its draws and submissions now, and when its last picture was asked:
       // a texture drawn since is pictured first.
@@ -925,6 +926,8 @@ DWORD run_impl() {
     // texture has been destroyed.
     bool session_read = false;
     mark_identity::ReplacementWatch replacements;
+    mark_identity::LostDisplayHold lost_sides;
+    std::array<std::uint64_t, MaxDisplaySides> last_targets{};
     // The panels those replacements belong to: only their pages are asked.
     mark_identity::ReplacementTargets targets;
     std::uint64_t shown_mask{};       // While shown_again: the panels asked, 0 for every page.
@@ -1174,8 +1177,9 @@ DWORD run_impl() {
       if (!entry || entry->read)
         return;
       ++entry->tries;
-      const bool after_show = mark_scan.shown_ms && now - mark_scan.shown_ms < mark_identity::MarkRetryMs * 2;
-      entry->next_ms = now + mark_identity::mark_retry_delay_ms(entry->tries, after_show);
+      entry->next_ms = now + mark_identity::mark_retry_delay_ms(entry->tries, entry->fast_retry);
+      if (entry->tries >= 2)
+        entry->fast_retry = false;
       if (marks) {
         entry->read = true;
         const auto* texture = panel_identity.store.find(id);
@@ -1197,12 +1201,16 @@ DWORD run_impl() {
         mark_scan.lost = mark_scan.wanted_unassigned = mark_scan.asked_sides = 0;
         mark_scan.replacements.reset();
         mark_scan.targets.reset();
+        mark_scan.lost_sides.reset();
+        mark_scan.last_targets = {};
         mark_scan.shown_mask = 0;
         mark_scan.verdict.reset();
         // The last flight's pictures without marks do not count for this one:
         // its listed textures are counted again below, before they are pruned.
-        for (auto& entry : mark_scan.entries)
+        for (auto& entry : mark_scan.entries) {
           entry.empty = false;
+          entry.fast_retry = false;
+        }
       }
       const bool companion = snapshot.result == win::DisplaySnapshotResult::pending;
       if (mark_scan.pending_id && companion) {
@@ -1271,8 +1279,14 @@ DWORD run_impl() {
         std::erase_if(mark_scan.entries, [&](const MarkScan::Entry& entry) {
           const bool gone = std::none_of(records.begin(), records.end(), [&](const auto& record) { return record.id == entry.id; });
           lost += gone && entry.read;
-          if (gone && entry.read && replaced)
+          if (gone && entry.read && replaced) {
             mark_scan.targets.lost(entry.panel);
+            for (unsigned side = 0; side < MaxDisplaySides; ++side)
+              if (mark_scan.last_targets[side] && entry.id == mark_scan.last_targets[side]) {
+                mark_scan.lost_sides.lost_side(side, now);
+                mark_scan.last_targets[side] = 0;
+              }
+          }
           return gone;
         });
         // Textures already gone at a session's first refresh went with the
@@ -1290,8 +1304,12 @@ DWORD run_impl() {
             entry->activity = record.draws + record.activity;
           else {
             const auto activity = record.draws + record.activity;
-            mark_scan.entries.push_back(
-                {.id = record.id, .next_ms = now, .seen_ms = now, .activity = activity, .tried_activity = activity});
+            mark_scan.entries.push_back({.id = record.id,
+                                         .next_ms = now,
+                                         .fast_retry = mark_scan.shown_again,
+                                         .seen_ms = now,
+                                         .activity = activity,
+                                         .tried_activity = activity});
             mark_scan.last_new_ms = now;
           }
         }
@@ -1335,6 +1353,7 @@ DWORD run_impl() {
         for (auto& entry : mark_scan.entries)
           if (!entry.read && (!panels || entry.seen_ms + recent >= now)) {
             entry.tries = 0;
+            entry.fast_retry = true;
             entry.next_ms = now + mark_identity::mark_retry_delay_ms(entry.tries, true);
           }
       };
@@ -1345,8 +1364,10 @@ DWORD run_impl() {
       const auto take_down = [&](const char* why) {
         native_camera::signal_panel_marks_read();
         for (auto& entry : mark_scan.entries)
-          if (!entry.read)
+          if (!entry.read) {
             entry.tries = MarkTries;
+            entry.fast_retry = false;
+          }
         char detail[192];
         std::snprintf(detail, sizeof(detail),
                       "Display marks: %u of %zu panel textures read; cockpit pages told to take their marks down (%s).", read_entries(),
@@ -1822,6 +1843,10 @@ DWORD run_impl() {
       warmup_startup = {};
       rate = feeds = source_rate = 0;
       auto_policy.reset();  // Another aircraft has its own camera cost.
+      if (applied_profile != pending_profile) {
+        mark_scan.last_targets = {};
+        mark_scan.lost_sides.reset();
+      }
       applied_profile = pending_profile;
       applied_profile_request = pending_profile_request;
       applied_session_epoch = pending_session_epoch;
@@ -1910,6 +1935,11 @@ DWORD run_impl() {
     if (!mask && !door && !test_scene && !prewarm.active())
       failed = false;
     const auto targets = win::target_ids();
+    for (unsigned side = 0; side < targets.size() && side < MaxDisplaySides; ++side)
+      if (targets[side]) {
+        mark_scan.last_targets[side] = targets[side];
+        mark_scan.lost_sides.routed(side);
+      }
     unsigned assigned = 0;
     for (unsigned side = 0; side < targets.size(); ++side)
       assigned |= targets[side] ? 1u << side : 0u;
@@ -2489,6 +2519,12 @@ DWORD run_impl() {
     // A sentence for the Overview, which shows this message; the code stays for reports.
     char taxi_message[sizeof(status.message)];
     std::snprintf(taxi_message, sizeof(taxi_message), "Waiting for the aircraft's TAXI buttons (%s).", buttons.error);
+    const auto side_missing = [&](unsigned side) {
+      if (targets[side])
+        return false;
+      const bool other_live = (side != 0 && targets[0]) || (side != 1 && targets[1]) || (side != 2 && targets[2]);
+      return !(other_live && mark_scan.replacements.pending(now) && mark_scan.lost_sides.active(side, now));
+    };
     const char* message =
         !connected || !settings.enabled ? "Disconnected. Use Connect in the Windows companion."
         : degraded && graphics.admission_halted
@@ -2503,11 +2539,10 @@ DWORD run_impl() {
         : !manual_only && !buttons.valid                                                                ? taxi_message
         : commandable && taxi_request_status.failed && taxi_request_status.serial == settings.taxi_request
             ? "Aircraft TAXI-button change was not confirmed. Try the shortcut again."
-        : (single_display
-               ? !targets[0] || (((mask | door) & 4u) && !targets[2])
-               : ((mask | door) ? ((((mask | door) & 1u) && !targets[0]) || (((mask | door) & 2u) && !targets[1]) ||
-                                   (((mask | door) & 4u) && !targets[2]))
-                                : ((!targets[0] || !targets[1]) && !(mark_scan.replacements.pending(now) && (targets[0] || targets[1])))))
+        : (single_display ? side_missing(0) || (((mask | door) & 4u) && side_missing(2))
+                          : ((mask | door) ? ((((mask | door) & 1u) && side_missing(0)) || (((mask | door) & 2u) && side_missing(1)) ||
+                                              (((mask | door) & 4u) && side_missing(2)))
+                                           : (side_missing(0) || side_missing(1))))
             ? target_message
         : !active && settings.calibration_mask ? "Calibration requested on the selected display."
         : stopped_camera                       ? stopped_camera

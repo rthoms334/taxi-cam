@@ -26,6 +26,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "display_sides.hpp"
 #include "panel_marks.hpp"
 
 namespace taxi_camera::mark_identity {
@@ -163,6 +164,27 @@ class ReplacementWatch {
  private:
   bool owed_ = false;
   std::uint64_t hold_until_ = 0;
+};
+
+// Per-side hold for a previously routed display texture that was just
+// destroyed: avoids flashing the missing-displays message while another
+// display stays live and the replacement is still being read. Unrelated
+// texture losses never arm a side, and an unfound side stays unheld.
+class LostDisplayHold {
+ public:
+  void lost_side(unsigned side, std::uint64_t now) noexcept {
+    if (side < until_.size())
+      until_[side] = now + ReplacementWatch::HoldMs;
+  }
+  void routed(unsigned side) noexcept {
+    if (side < until_.size())
+      until_[side] = 0;
+  }
+  bool active(unsigned side, std::uint64_t now) const noexcept { return side < until_.size() && until_[side] && now < until_[side]; }
+  void reset() noexcept { until_ = {}; }
+
+ private:
+  std::array<std::uint64_t, MaxDisplaySides> until_{};
 };
 
 // The pages a replacement's show is for: the panels of the read textures
