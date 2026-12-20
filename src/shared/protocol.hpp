@@ -41,7 +41,8 @@ namespace taxi_camera::standalone {
 // (door_side, door_live, door_on); Status gains lvar_generation/lvars (what the
 // bridge reads from them) and door_state.
 // Protocol 28: Settings film_grain and black_and_white (the cameras' looks).
-constexpr std::uint32_t ProtocolMagic = 0x54415849, ProtocolVersion = 29;
+// Protocol 30: Status startup_refused (explicit bridge startup refusal flag).
+constexpr std::uint32_t ProtocolMagic = 0x54415849, ProtocolVersion = 30;
 constexpr const wchar_t* Version = TAXI_CAM_VERSION_WIDE;
 // Settings::door_side of an aircraft without a door camera display.
 inline constexpr std::uint32_t DoorSideNone = MaxDisplaySides;
@@ -209,6 +210,8 @@ struct Status {
   LvarBindingStates lvars{};
   // Protocol 27: DoorState of the door camera.
   std::uint32_t door_state{};
+  // Protocol 30: 1 only when the bridge explicitly refused graphics startup.
+  std::uint32_t startup_refused{};
 };
 struct Shared {
   std::uint32_t magic{}, version{}, bytes{}, owner_pid{};

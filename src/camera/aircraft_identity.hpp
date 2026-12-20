@@ -171,6 +171,14 @@ inline bool next_panel_discovery(bool current, const AircraftIdentitySample& ide
     return current;
   return (!identity.detected_profile || identity.detected_profile == profiles::DiscoveredProfileId) && identity.path[0] != '\0';
 }
+// Unmatched aircraft discovery: holds the live texture scan open while the
+// loaded aircraft has no profile yet (not a set-up aircraft, whose named
+// displays form a closed set). A stale sample keeps the last decision.
+inline bool next_unknown_aircraft(bool current, const AircraftIdentitySample& identity) noexcept {
+  if (!identity.fresh)
+    return current;
+  return !identity.detected_profile && identity.path[0] != '\0';
+}
 // Two distinct metadata samples must agree; repeated UI refreshes cannot count
 // as repeated simulator observations. Missing data never selects a fallback.
 // variant tells set-up aircraft apart (they share DiscoveredProfileId).

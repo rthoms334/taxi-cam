@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace taxi_camera::standalone::reset_endpoint {
 enum class Kind { native, vtable_hook, detour };
@@ -43,15 +44,17 @@ inline bool read_guarded_bytes(const void* address, void* out, std::size_t count
   std::size_t remaining = count;
   while (remaining > 0) {
     MEMORY_BASIC_INFORMATION m{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &m, sizeof(m)) || m.State != MEM_COMMIT || !readable_protection(m.Protect))
+    if (VirtualQuery(reinterpret_cast<const void*>(cursor), &m, sizeof(m)) != sizeof(m) || m.State != MEM_COMMIT ||
+        !readable_protection(m.Protect))
       return false;
     const auto region_base = reinterpret_cast<std::uintptr_t>(m.BaseAddress);
-    const auto region_end = region_base + m.RegionSize;
-    if (region_end <= cursor)
+    if (cursor < region_base || cursor - region_base >= m.RegionSize)
       return false;
-    const std::size_t available = region_end - cursor;
+    const std::size_t available = m.RegionSize - (cursor - region_base);
     const std::size_t chunk = remaining < available ? remaining : available;
-    std::memcpy(dst, reinterpret_cast<const void*>(cursor), chunk);
+    SIZE_T copied = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(cursor), dst, chunk, &copied) == FALSE || copied != chunk)
+      return false;
     cursor += chunk;
     dst += chunk;
     remaining -= chunk;
@@ -59,6 +62,9 @@ inline bool read_guarded_bytes(const void* address, void* out, std::size_t count
   return true;
 }
 
+// Decodes common x86-64 entry jumps (EB, E9, FF 25, 48 B8..FF E0/50 C3,
+// 49 BB/BA..41 FF E3/E2). Unrecognised encodings return false with read_failed
+// left false, so callers treat the result as observe-only diagnostic evidence.
 template <class ReadBytes>
 inline bool decode_entry_jump(const void* address, ReadBytes&& read_bytes, const void*& target, bool& read_failed) noexcept {
   target = nullptr;
@@ -144,6 +150,9 @@ inline bool decode_entry_jump(const void* address, ReadBytes&& read_bytes, const
   return false;
 }
 
+// Observe-only bootstrap inspection: Kind::native means no recognised entry
+// jump was found at attach time. Unrecognised detour encodings and hooks
+// installed after attach are not detected.
 template <class IsNative, class IsExecutableImage, class ReadBytes>
 inline Inspection inspect(const void* entry, IsNative&& is_native, IsExecutableImage&& is_exec_image, ReadBytes&& read_bytes) noexcept {
   if (!entry)

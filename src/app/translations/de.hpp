@@ -17,7 +17,8 @@ inline constexpr Translation GermanTranslations[]{
     {L"Aircraft profile selected. Reconnecting its cameras and displays.",
      L"Flugzeugprofil ausgewählt. Seine Kameras und Anzeigen werden neu verbunden."},
     {L"Another graphics add-on ({0}) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS.",
-     L"Ein anderes Grafik-Add-on ({0}) steht im Konflikt mit dem Direct3D-Hook von Taxi Cam. Deaktiviere es und starte MSFS neu."},
+     L"Ein anderes Grafik-Add-on ({0}) steht im Konflikt mit dem Direct3D-Hook von Taxi Cam. Deaktivieren Sie es und starten Sie MSFS "
+     L"neu."},
     {L"Every aircraft Taxi Cam has a setup for. Change one in Aircraft while it is loaded. Copy to this aircraft starts the aircraft "
      L"loaded "
      L"now from one you set up; Remove deletes one you set up.",

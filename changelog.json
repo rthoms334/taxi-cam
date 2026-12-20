@@ -13,7 +13,8 @@
         "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area.",
         "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable.",
         "When an aircraft recreates a cockpit display mid-flight, Taxi Cam now checks for the replacement sooner instead of waiting a full second, and no longer flashes the missing-displays message while another display is still active.",
-        "Taxi Cam now checks for conflicting Direct3D Reset hooks (such as renodx-dlss.addon64) before attaching, staying off and naming the conflicting add-on instead of crashing MSFS."
+        "On aircraft with a placed lower display such as the iniBuilds A350 V2, and on aircraft you have already set up, Taxi Cam now finishes its initial display scan once your displays are found instead of keeping it running for the rest of the flight.",
+        "When connecting, Taxi Cam now checks for the conflicting RenoDX DLSS 5 add-ons (renodx-dlss.addon64 and renodx-dlss5.addon64), refusing to attach and naming the add-on instead of installing its hooks over it."
       ]
     },
     {
