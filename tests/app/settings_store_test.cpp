@@ -612,16 +612,16 @@ void sibling_variant_matching() {
   // the shared family layout.ini fallback.
   select_fixture(L"has-discovered-variant");
   Settings saved_sibling;
-  require(load_settings(saved_sibling, L"missing-installation", profiles::A380.id), "Load baseline defaults for sibling fixture");
   saved_sibling.profile = profiles::DiscoveredProfileId;
+  saved_sibling.mounts = profiles::DiscoveredMounts;
   profiles::DiscoveredLayout layout{};
   std::strcpy(layout.key, fnx_320_cfm.c_str());
   layout.sides = 2;
   layout.padding = {0, 0, 0, 0};
-  std::strcpy(layout.textures[0], "VCockpit01");
-  std::strcpy(layout.textures[1], "VCockpit02");
-  layout.shapes[0] = {1024, 1024, 1};
-  layout.shapes[1] = {1024, 1024, 1};
+  std::strcpy(layout.textures[0], "$PFD_CAPT");
+  std::strcpy(layout.textures[1], "$PFD_FO");
+  layout.shapes[0] = {768, 768, 5};
+  layout.shapes[1] = {768, 768, 5};
   saved_sibling.discovered = layout;
   require(save_settings(saved_sibling), "Save discovered sibling and family layout.ini");
   require(GetFileAttributesW(discovered_layout_path(fnx_321_iae).c_str()) != INVALID_FILE_ATTRIBUTES, "Family layout.ini exists");

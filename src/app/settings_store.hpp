@@ -341,7 +341,8 @@ inline bool save_settings(const Settings& s, bool select = true);
 // the copy, saved and ready to select.
 inline bool copy_discovered_variant(std::string_view source, std::string_view target, const std::wstring& installation, Settings& out) {
   profiles::VariantKey own{};
-  if (!profiles::variant_key(target, own) || std::string_view(own.data()) != target || target.size() >= profiles::MaxVariantKey)
+  if (!has_discovered_variant(source) || !profiles::variant_key(target, own) || std::string_view(own.data()) != target ||
+      target.size() >= profiles::MaxVariantKey)
     return false;
   Settings copy;
   if (!load_settings(copy, installation, profiles::DiscoveredProfileId, source, nullptr))

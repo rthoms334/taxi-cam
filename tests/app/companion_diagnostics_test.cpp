@@ -538,15 +538,15 @@ void sibling_copy_offer_tests() {
   std::strcpy(layout.key, sibling_key.c_str());
   layout.sides = 2;
   layout.padding = {0, 0, 0, 0};
-  std::strcpy(layout.textures[0], "VCockpit01");
-  std::strcpy(layout.textures[1], "VCockpit02");
-  layout.shapes[0] = {1024, 1024, 1};
-  layout.shapes[1] = {1024, 1024, 1};
+  std::strcpy(layout.textures[0], "$PFD_CAPT");
+  std::strcpy(layout.textures[1], "$PFD_FO");
+  layout.shapes[0] = {768, 768, 5};
+  layout.shapes[1] = {768, 768, 5};
 
   win::Settings sibling_settings;
-  require(win::load_settings(sibling_settings, L"", profiles::A380.id), "Load baseline settings for sibling copy test");
   sibling_settings.profile = profiles::DiscoveredProfileId;
   sibling_settings.discovered = layout;
+  sibling_settings.mounts = profiles::DiscoveredMounts;
   sibling_settings.mounts[0] = {1.25, 2.5, 3.75, -12.5, 4.25, 0.75};
   require(win::save_settings(sibling_settings), "Save sibling variant.ini and family layout.ini");
   require(GetFileAttributesW(win::discovered_layout_path(target_key).c_str()) != INVALID_FILE_ATTRIBUTES,
@@ -594,7 +594,7 @@ void sibling_copy_offer_tests() {
   // A stale alert callback must not overwrite a variant.ini saved since the alert opened.
   profiles::DiscoveredLayout own_layout = layout;
   std::strcpy(own_layout.key, target_key.c_str());
-  own_layout.shapes[0] = {512, 512, 1};
+  own_layout.shapes[0] = {512, 512, 5};
   loaded_target.discovered = own_layout;
   loaded_target.mounts[0] = {-2.0, 1.5, 4.0, -8.0, 0.0, 0.9};
   require(win::save_settings(loaded_target), "Overwrite target variant.ini with distinct user setup");
