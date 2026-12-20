@@ -7107,7 +7107,8 @@ void prompt_choose_displays() {
 // Guards the copy-sibling alert action against a target switch or a variant.ini
 // that was saved while the alert was on screen.
 bool apply_sibling_alert_copy(std::string_view source, std::string_view target_key) {
-  sibling_alert_for = 0;
+  if (sibling_alert_for)
+    close_alert();
   win::Status latest;
   {
     const std::lock_guard lock(app_mutex);

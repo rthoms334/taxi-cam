@@ -603,7 +603,10 @@ void sibling_copy_offer_tests() {
   loaded_target.mounts[0] = {-2.0, 1.5, 4.0, -8.0, 0.0, 0.9};
   require(win::save_settings(loaded_target), "Overwrite target variant.ini with distinct user setup");
   invalidate_variant_caches();
-  require(!apply_sibling_alert_copy(sibling_key, target_key), "Stale alert copy refuses to overwrite existing variant.ini");
+  alert_view.window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+  sibling_alert_for = 42;
+  require(alert_view.window && !apply_sibling_alert_copy(sibling_key, target_key) && !alert_view.window && !sibling_alert_for,
+          "Stale alert copy closes open sibling alert and refuses to overwrite existing variant.ini");
   win::Settings kept_target;
   require(win::load_settings(kept_target, L"", profiles::DiscoveredProfileId, target_key) &&
               kept_target.mounts[0] == loaded_target.mounts[0] && kept_target.discovered.shapes[0].width == 512,
