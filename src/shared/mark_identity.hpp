@@ -26,6 +26,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "display_sides.hpp"
 #include "panel_marks.hpp"
 
 namespace taxi_camera::mark_identity {
@@ -96,7 +97,8 @@ inline unsigned panel_number(const char* section) noexcept {
 // pictures without marks of 3 textures within 1.0 s of the request and its
 // first mark 0.45 s later (2026-11-05). The verdict therefore also waits for the scan to
 // settle (scan_settled): textures listed, each read or tried MarkTries
-// times a second apart, or 10 s since the marks were last asked for.
+// times (300 ms for the first two retries after a show, then 1 s apart), or
+// 10 s since the marks were last asked for.
 // Once given, it holds until a texture is read or the aircraft session
 // changes (reset), so a texture created later does not take it back.
 inline constexpr unsigned MissingMarkPictures = 8, MissingMarkTextures = 3;
@@ -118,6 +120,14 @@ class PackageVerdict {
  private:
   bool inactive_ = false;
 };
+
+// First retry delays after asking cockpit pages to re-show their marks:
+// taxi-cam-marks.js polls every 250 ms (IDLE_POLL_MS), so probe soon after
+// a show instead of waiting a full second (issue #200).
+inline constexpr std::uint64_t MarkAskRetryMs = 300, MarkRetryMs = 1000;
+inline constexpr std::uint64_t mark_retry_delay_ms(unsigned tries, bool after_show) noexcept {
+  return after_show && tries < 2 ? MarkAskRetryMs : MarkRetryMs;
+}
 
 // A panel texture whose marks were read can be destroyed at any time: the
 // simulator and its aircraft recreate them in flight (the Fenix A320: 59
@@ -154,6 +164,56 @@ class ReplacementWatch {
  private:
   bool owed_ = false;
   std::uint64_t hold_until_ = 0;
+};
+
+// Per-side hold for a previously routed display texture that was just
+// destroyed: avoids flashing the missing-displays message while another
+// display stays live and the replacement is still being read. Unrelated
+// texture losses never arm a side, and an unfound side stays unheld. When a
+// show has to wait out ReplacementWatch::GapMs, the hold stays active until
+// shown(now) extends it by HoldMs, capped at GapMs + HoldMs from arming.
+class LostDisplayHold {
+ public:
+  void lost_side(unsigned side, std::uint64_t now, bool marks_up = false) noexcept {
+    if (side >= until_.size())
+      return;
+    if (!active(side, now))
+      armed_at_[side] = now;
+    until_[side] = now + ReplacementWatch::HoldMs;
+    owed_[side] = !marks_up;
+  }
+  void shown(std::uint64_t now) noexcept {
+    for (unsigned side = 0; side < until_.size(); ++side) {
+      if (!owed_[side])
+        continue;
+      owed_[side] = false;
+      const auto cap = armed_at_[side] + ReplacementWatch::GapMs + ReplacementWatch::HoldMs;
+      until_[side] = std::min(cap, std::max(until_[side], now + ReplacementWatch::HoldMs));
+    }
+  }
+  void routed(unsigned side) noexcept {
+    if (side >= until_.size())
+      return;
+    armed_at_[side] = 0;
+    until_[side] = 0;
+    owed_[side] = false;
+  }
+  bool active(unsigned side, std::uint64_t now) const noexcept {
+    if (side >= until_.size() || !until_[side])
+      return false;
+    if (now >= armed_at_[side] + ReplacementWatch::GapMs + ReplacementWatch::HoldMs)
+      return false;
+    return owed_[side] || now < until_[side];
+  }
+  void reset() noexcept {
+    armed_at_ = {};
+    until_ = {};
+    owed_ = {};
+  }
+
+ private:
+  std::array<std::uint64_t, MaxDisplaySides> armed_at_{}, until_{};
+  std::array<bool, MaxDisplaySides> owed_{};
 };
 
 // The pages a replacement's show is for: the panels of the read textures

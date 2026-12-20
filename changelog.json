@@ -5,7 +5,8 @@
       "date": "2026-12-20",
       "fixes": [
         "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area.",
-        "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable."
+        "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable.",
+        "When an aircraft recreates a cockpit display mid-flight, Taxi Cam now checks for the replacement sooner instead of waiting a full second, and no longer flashes the missing-displays message while another display is still active."
       ]
     },
     {
