@@ -4,7 +4,7 @@
       "version": "1.4.4",
       "date": "2026-12-20",
       "fixes": [
-        "Third-party liveries and cabin presets for the iniBuilds A350 are now recognised automatically, and camera shortcuts say when the selected aircraft profile does not match the loaded aircraft."
+        "Camera shortcuts now say when the loaded aircraft is recognised as a different profile instead of reporting that TAXI-button state is unavailable."
       ]
     },
     {
