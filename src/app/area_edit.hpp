@@ -97,4 +97,13 @@ inline LPCWSTR cursor(int handle) noexcept {
 inline bool same(const profiles::DisplayRect& a, const profiles::DisplayRect& b) noexcept {
   return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
+// Unscaled layout coordinates (96 DPI) for the Display area picker dialog so
+// the preview well, readout bar and footer buttons cannot overlap.
+struct PickerLayout {
+  int dialog_width = 900, dialog_height = 700;
+  int well_x = 20, well_y = 92, well_width = 860, well_height = 520;
+  int info_y = 618, info_height = 24;
+  int button_y = 650, button_height = 34;
+};
+inline constexpr PickerLayout AreaPickerLayout{};
 }  // namespace taxi_camera::standalone::area_edit
