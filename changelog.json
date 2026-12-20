@@ -1,6 +1,13 @@
 {
   "releases": [
     {
+      "version": "1.4.4",
+      "date": "2026-12-20",
+      "fixes": [
+        "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area."
+      ]
+    },
+    {
       "version": "1.4.3",
       "date": "2026-12-19",
       "fixes": [

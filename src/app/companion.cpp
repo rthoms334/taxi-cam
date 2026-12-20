@@ -2411,7 +2411,8 @@ struct AreaPicker {
 constexpr int AreaPickerWholeId = 713, AreaPickerInfoId = 712;
 // The picture's place in the dialog: the snapshot fitted into its well.
 RECT area_picker_picture() {
-  const auto well = rectangle(20, 92, 860, 520);
+  constexpr auto& l = win::area_edit::AreaPickerLayout;
+  const auto well = rectangle(l.well_x, l.well_y, l.well_width, l.well_height);
   if (!snapshot_view.image || snapshot_view.width <= 0 || snapshot_view.height <= 0)
     return well;
   const int ww = well.right - well.left, wh = well.bottom - well.top;
@@ -2480,7 +2481,8 @@ void update_area_picker_info(HWND hwnd) {
   SetDlgItemTextW(hwnd, AreaPickerInfoId, message.text().c_str());
 }
 void paint_area_picker(HDC dc) {
-  const auto well = rectangle(20, 92, 860, 520);
+  constexpr auto& l = win::area_edit::AreaPickerLayout;
+  const auto well = rectangle(l.well_x, l.well_y, l.well_width, l.well_height);
   HBRUSH fill = CreateSolidBrush(Well);
   FillRect(dc, &well, fill);
   DeleteObject(fill);
@@ -2596,17 +2598,20 @@ int area_picker_gauge_click(POINT point, int hit) {
 INT_PTR CALLBACK area_picker_dialog(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
   auto& p = area_picker;
   if (message == WM_INITDIALOG) {
-    place_dialog(hwnd, tr(L"Taxi Cam — Display area"), 900, 700);
+    constexpr auto& layout = win::area_edit::AreaPickerLayout;
+    place_dialog(hwnd, tr(L"Taxi Cam — Display area"), layout.dialog_width, layout.dialog_height);
     win::UiMessage title;
     title.add(ui_text(L"Display area: {0}"), {display_side_title(draft(), p.side)});
-    dialog_control(hwnd, L"STATIC", title.text().c_str(), -1, 20, 17, 860, 28, 0, heading);
+    dialog_control(hwnd, L"STATIC", title.text().c_str(), -1, layout.well_x, 17, layout.well_width, 28, 0, heading);
     dialog_control(hwnd, L"STATIC",
-                   tr(L"Click a gauge to use it, or drag the frame and its handles. The cameras are drawn inside this area."), -1, 20, 54,
-                   860, 30);
-    dialog_control(hwnd, L"STATIC", L"", AreaPickerInfoId, 20, 530, 860, 24, 0, small);
-    dialog_control(hwnd, L"BUTTON", tr(L"Whole panel"), AreaPickerWholeId, 20, 650, 140, 34, WS_TABSTOP);
-    dialog_control(hwnd, L"BUTTON", tr(L"Cancel"), IDCANCEL, 652, 650, 110, 34, WS_TABSTOP);
-    const auto done = dialog_control(hwnd, L"BUTTON", tr(L"Done"), IDOK, 772, 650, 108, 34, WS_TABSTOP | BS_DEFPUSHBUTTON);
+                   tr(L"Click a gauge to use it, or drag the frame and its handles. The cameras are drawn inside this area."), -1,
+                   layout.well_x, 54, layout.well_width, 30);
+    dialog_control(hwnd, L"STATIC", L"", AreaPickerInfoId, layout.well_x, layout.info_y, layout.well_width, layout.info_height, 0, small);
+    dialog_control(hwnd, L"BUTTON", tr(L"Whole panel"), AreaPickerWholeId, layout.well_x, layout.button_y, 140, layout.button_height,
+                   WS_TABSTOP);
+    dialog_control(hwnd, L"BUTTON", tr(L"Cancel"), IDCANCEL, 652, layout.button_y, 110, layout.button_height, WS_TABSTOP);
+    const auto done =
+        dialog_control(hwnd, L"BUTTON", tr(L"Done"), IDOK, 772, layout.button_y, 108, layout.button_height, WS_TABSTOP | BS_DEFPUSHBUTTON);
     SetTimer(hwnd, 1, 200, nullptr);
     SetFocus(done);
     hide_focus_cues(hwnd);
