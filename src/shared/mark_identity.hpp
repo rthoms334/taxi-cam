@@ -96,7 +96,8 @@ inline unsigned panel_number(const char* section) noexcept {
 // pictures without marks of 3 textures within 1.0 s of the request and its
 // first mark 0.45 s later (2026-11-05). The verdict therefore also waits for the scan to
 // settle (scan_settled): textures listed, each read or tried MarkTries
-// times a second apart, or 10 s since the marks were last asked for.
+// times (300 ms for the first two retries after a show, then 1 s apart), or
+// 10 s since the marks were last asked for.
 // Once given, it holds until a texture is read or the aircraft session
 // changes (reset), so a texture created later does not take it back.
 inline constexpr unsigned MissingMarkPictures = 8, MissingMarkTextures = 3;
@@ -118,6 +119,14 @@ class PackageVerdict {
  private:
   bool inactive_ = false;
 };
+
+// First retry delays after asking cockpit pages to re-show their marks:
+// taxi-cam-marks.js polls every 250 ms (IDLE_POLL_MS), so probe soon after
+// a show instead of waiting a full second (issue #200).
+inline constexpr std::uint64_t MarkAskRetryMs = 300, MarkRetryMs = 1000;
+inline constexpr std::uint64_t mark_retry_delay_ms(unsigned tries, bool after_show) noexcept {
+  return after_show && tries < 2 ? MarkAskRetryMs : MarkRetryMs;
+}
 
 // A panel texture whose marks were read can be destroyed at any time: the
 // simulator and its aircraft recreate them in flight (the Fenix A320: 59

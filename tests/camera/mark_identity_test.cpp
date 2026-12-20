@@ -297,6 +297,14 @@ int main() {
   other.shown(11000);
   require(!other.due(11001, true, 0) && other.pending(11000 + hold - 1), "then served and held like any loss");
 
+  // Retry delay after asking pages to show their marks matches JS polling
+  // (IDLE_POLL_MS = 250 ms) for the first two probes, then backs off to 1 s.
+  require(mark_retry_delay_ms(0, true) == MarkAskRetryMs, "first probe after show waits MarkAskRetryMs");
+  require(mark_retry_delay_ms(1, true) == MarkAskRetryMs, "second probe after show retries quickly");
+  require(mark_retry_delay_ms(2, true) == MarkRetryMs, "third and later probes back off to MarkRetryMs");
+  require(mark_retry_delay_ms(0, false) == MarkRetryMs && mark_retry_delay_ms(1, false) == MarkRetryMs,
+          "outside a recent show, probes always use MarkRetryMs");
+
   std::printf("mark-identity: %u checks passed\n", checks);
   return 0;
 }

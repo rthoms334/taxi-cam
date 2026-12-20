@@ -884,8 +884,9 @@ DWORD run_impl() {
   // texture not drawn since it was listed waits MarkUndrawnMs for drawn ones
   // to go first: half of the A380X's are never drawn, and picturing them
   // first held its displays back by seconds.
-  constexpr std::uint64_t MarkRetryMs = 1000, MarkRefreshMs = 250, MarkQuietMs = 3000, MarkReshowGapMs = 60000, MarkPictureMs = 600,
-                          MarkShowMs = 20000, MarkUndrawnMs = 1000, MarkSettleMs = 10000;
+  constexpr std::uint64_t MarkRefreshMs = 250, MarkQuietMs = 3000, MarkReshowGapMs = 60000, MarkPictureMs = 600, MarkShowMs = 20000,
+                          MarkUndrawnMs = 1000, MarkSettleMs = 10000;
+  constexpr std::uint64_t MarkRetryMs = mark_identity::MarkRetryMs;
   struct MarkScan {
     struct Entry {
       std::uint64_t id{}, next_ms{};
@@ -1173,7 +1174,8 @@ DWORD run_impl() {
       if (!entry || entry->read)
         return;
       ++entry->tries;
-      entry->next_ms = now + MarkRetryMs;
+      const bool after_show = mark_scan.shown_ms && now - mark_scan.shown_ms < mark_identity::MarkRetryMs * 2;
+      entry->next_ms = now + mark_identity::mark_retry_delay_ms(entry->tries, after_show);
       if (marks) {
         entry->read = true;
         const auto* texture = panel_identity.store.find(id);
@@ -1333,7 +1335,7 @@ DWORD run_impl() {
         for (auto& entry : mark_scan.entries)
           if (!entry.read && (!panels || entry.seen_ms + recent >= now)) {
             entry.tries = 0;
-            entry.next_ms = now + MarkRetryMs;
+            entry.next_ms = now + mark_identity::mark_retry_delay_ms(entry.tries, true);
           }
       };
       // Unread textures are given up on: with the marks down a picture of one
@@ -2501,10 +2503,11 @@ DWORD run_impl() {
         : !manual_only && !buttons.valid                                                                ? taxi_message
         : commandable && taxi_request_status.failed && taxi_request_status.serial == settings.taxi_request
             ? "Aircraft TAXI-button change was not confirmed. Try the shortcut again."
-        : (single_display ? !targets[0] || (((mask | door) & 4u) && !targets[2])
-                          : ((mask | door) ? ((((mask | door) & 1u) && !targets[0]) || (((mask | door) & 2u) && !targets[1]) ||
-                                              (((mask | door) & 4u) && !targets[2]))
-                                           : (!targets[0] || !targets[1])))
+        : (single_display
+               ? !targets[0] || (((mask | door) & 4u) && !targets[2])
+               : ((mask | door) ? ((((mask | door) & 1u) && !targets[0]) || (((mask | door) & 2u) && !targets[1]) ||
+                                   (((mask | door) & 4u) && !targets[2]))
+                                : ((!targets[0] || !targets[1]) && !(mark_scan.replacements.pending(now) && (targets[0] || targets[1])))))
             ? target_message
         : !active && settings.calibration_mask ? "Calibration requested on the selected display."
         : stopped_camera                       ? stopped_camera

@@ -1,6 +1,13 @@
 {
   "releases": [
     {
+      "version": "1.4.4",
+      "date": "2026-12-20",
+      "fixes": [
+        "When an aircraft recreates a cockpit display mid-flight, Taxi Cam now checks for the replacement sooner instead of waiting a full second, and no longer flashes the missing-displays message while another display is still active."
+      ]
+    },
+    {
       "version": "1.4.3",
       "date": "2026-12-19",
       "fixes": [
