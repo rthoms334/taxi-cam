@@ -6,7 +6,7 @@
       "features": [
         {
           "title": "Copy a setup between variants",
-          "text": "When you load a new variant of an aircraft you already set up, Taxi Cam offers to copy your displays, cameras and guides from the closest saved variant in one click."
+          "text": "When you load a new variant of an aircraft you already set up, Taxi Cam no longer creates a default setup automatically from the shared folder layout. Instead it offers to copy your displays, cameras and guides from the closest saved variant in one click, or let you set it up yourself."
         }
       ],
       "fixes": [

@@ -832,7 +832,9 @@ inline bool save_settings(const Settings& s, bool select) {
   if (!write(path, std::wstring(text, static_cast<std::size_t>(count)) + std::wstring(right, static_cast<std::size_t>(right_count)) +
                        displays + door + bindings + layout))
     return false;
-  // The airplane folder's latest layout lets its other presets start from it.
+  // Keep the airplane folder's latest layout. Auto aircraft waits for each
+  // variant's own variant.ini and offers to copy the closest saved sibling
+  // instead of creating a default-mount setup automatically.
   const auto family = discovered ? discovered_layout_path(s.discovered.key) : std::wstring{};
   if (discovered && (family.empty() || !prepare_settings_file(family) || !write(family, layout)))
     return false;

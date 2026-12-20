@@ -570,6 +570,10 @@ void sibling_copy_offer_tests() {
   invalidate_variant_caches();
 
   // auto_profile must not auto-create target variant.ini from family layout.ini.
+  // Call twice with advancing identity samples because the first observe() never switches.
+  auto_profile();
+  status.heartbeat = GetTickCount64();
+  status.identity_sample_ms = status.heartbeat + 1;
   auto_profile();
   require(!win::has_discovered_variant(target_key) && current.profile == profiles::A359.id,
           "auto_profile does not auto-create target variant.ini from family layout.ini");

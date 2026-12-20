@@ -9197,7 +9197,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 {from, to});
             const int choice = MessageBoxW(hwnd, question.c_str(), tr(L"Copy saved aircraft"), MB_YESNOCANCEL | MB_ICONQUESTION);
             if (choice == IDYES) {
-              apply_copied_variant(source, target.data());
+              apply_sibling_alert_copy(source, target.data());
               return 0;
             }
             if (choice != IDNO)
