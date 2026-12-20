@@ -50,6 +50,22 @@ int main() {
   require(is(area_edit::fit({300, 300, 310, 310}, 768, 768, least), 273, 273, 337, 337), "small gauge grows about its centre");
   require(is(area_edit::fit({0, 1441, 683, 2050}, 2048, 2048, least), 0, 1439, 683, 2048), "gauge past the texture edge kept on it");
   require(area_edit::cursor(8) == MAKEINTRESOURCEW(32646) && area_edit::cursor(-1) == MAKEINTRESOURCEW(32512), "cursors");
+
+  // Display area picker well, readout bar and footer buttons never overlap
+  // and remain inside the dialog client area across standard Windows DPI scales.
+  constexpr auto& layout = area_edit::AreaPickerLayout;
+  for (const int dpi : {96, 120, 144, 168, 192}) {
+    const auto s = [&](int v) { return MulDiv(v, dpi, 96); };
+    const int well_bottom = s(layout.well_y + layout.well_height);
+    const int info_top = s(layout.info_y);
+    const int info_bottom = info_top + s(layout.info_height);
+    const int button_top = s(layout.button_y);
+    const int button_bottom = button_top + s(layout.button_height);
+    require(well_bottom < info_top, "area picker info bar clears preview well");
+    require(info_bottom < button_top, "area picker info bar clears footer buttons");
+    require(button_bottom < s(layout.dialog_height), "area picker footer fits dialog height");
+    require(s(layout.well_x + layout.well_width) < s(layout.dialog_width), "area picker well fits dialog width");
+  }
   std::printf("area-edit: %u checks passed\n", checks);
   return 0;
 }

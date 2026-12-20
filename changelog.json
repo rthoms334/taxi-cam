@@ -4,6 +4,7 @@
       "version": "1.4.4",
       "date": "2026-12-20",
       "fixes": [
+        "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area.",
         "When an aircraft recreates a cockpit display mid-flight, Taxi Cam now checks for the replacement sooner instead of waiting a full second, and no longer flashes the missing-displays message while another display is still active."
       ]
     },
