@@ -267,6 +267,43 @@ inline std::vector<std::string> saved_discovered_variants() {
   std::sort(keys.begin(), keys.end());
   return keys;
 }
+// Returns the closest saved variant in the same airplane family (excluding
+// target itself), preferring the longest case-insensitive common prefix of the
+// variant name, then shortest name length, then lexicographical order.
+inline std::string best_sibling_variant(std::string_view target, const std::vector<std::string>& saved) {
+  profiles::VariantKey own{};
+  if (!profiles::variant_key(target, own))
+    return {};
+  const std::string_view canonical(own.data());
+  const auto family = profiles::variant_family(canonical);
+  const auto target_name = profiles::variant_name(canonical);
+  std::string best;
+  std::size_t best_prefix = 0, best_len = 0;
+  for (const auto& candidate : saved) {
+    profiles::VariantKey cand_key{};
+    if (!profiles::variant_key(candidate, cand_key) || profiles::same_variant(canonical, candidate))
+      continue;
+    const std::string_view cand_canonical(cand_key.data());
+    if (!profiles::variant_detail::same_text(profiles::variant_family(cand_canonical), family))
+      continue;
+    const auto cand_name = profiles::variant_name(cand_canonical);
+    const auto limit = std::min(target_name.size(), cand_name.size());
+    std::size_t prefix = 0;
+    while (prefix < limit && profiles::variant_detail::fold(target_name[prefix]) == profiles::variant_detail::fold(cand_name[prefix]))
+      ++prefix;
+    const auto name_len = cand_name.size();
+    if (best.empty() || prefix > best_prefix || (prefix == best_prefix && name_len < best_len) ||
+        (prefix == best_prefix && name_len == best_len && candidate < best)) {
+      best = candidate;
+      best_prefix = prefix;
+      best_len = name_len;
+    }
+  }
+  return best;
+}
+inline std::string find_sibling_variant(std::string_view target) {
+  return best_sibling_variant(target, saved_discovered_variants());
+}
 // Deletes a set-up aircraft's settings: its variant.ini, the folders left
 // empty, and its airplane folder's layout.ini with the folder's last variant.
 inline bool remove_discovered_variant(std::string_view key) {

@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "1.4.4",
+      "date": "2026-12-20",
+      "features": [
+        {
+          "title": "Copy a setup between liveries and variants",
+          "text": "When you load a new variant of an aircraft you already set up, Taxi Cam offers to copy your displays, cameras and guides from the closest saved variant in one click."
+        }
+      ]
+    },
+    {
       "version": "1.4.3",
       "date": "2026-12-19",
       "fixes": [

@@ -4252,6 +4252,24 @@ bool saved_layout(const profiles::VariantKey& key, std::uint64_t now) {
   }
   return saved_variant.saved;
 }
+struct SiblingVariant {
+  profiles::VariantKey key{};
+  std::string source;
+  std::uint64_t checked_ms{};
+} sibling_variant;
+std::string family_sibling(const win::Status& sample) {
+  if (!unsupported_aircraft(sample))
+    return {};
+  const auto target = loaded_variant(sample);
+  if (!target[0])
+    return {};
+  const auto now = GetTickCount64();
+  if (saved_layout(target, now))
+    return {};
+  if (target != sibling_variant.key || now - sibling_variant.checked_ms >= 5000)
+    sibling_variant = {target, win::find_sibling_variant(target.data()), now};
+  return sibling_variant.source;
+}
 std::uint64_t variant_hash(const profiles::VariantKey& key) noexcept {
   std::uint64_t hash = 14695981039346656037ull;
   for (const char c : key) {
@@ -5705,6 +5723,7 @@ void remove_setup_variant(HWND hwnd) {
     return;
   }
   saved_variant = {};  // Automatic selection must not find it in its cache.
+  sibling_variant = {};
   // The aircraft in use is no longer set up: the default profile takes over
   // until it is set up again.
   win::Settings next;
@@ -5715,6 +5734,29 @@ void remove_setup_variant(HWND hwnd) {
   }
   fill_saved_list(hwnd);
   SetDlgItemTextW(hwnd, 803, tr_format(L"{0} removed.", {name}).c_str());
+}
+// Copies a saved variant's setup onto `target`, selects it, refreshes caches
+// and rebuilds controls. Returns false if pending edits are invalid or the copy
+// cannot be written.
+bool apply_copied_variant(std::string_view source, std::string_view target) {
+  if (!apply())
+    return false;
+  const auto s = draft();
+  win::Settings next;
+  if (!win::copy_discovered_variant(source, target, installation, next))
+    return false;
+  next.enabled = s.enabled;
+  if (win::prepare_profile_selection(next, s, s.auto_profile != 0) && win::save_settings(next)) {
+    live_view.door_taken = false;
+    publish(next);
+  }
+  saved_variant = {};
+  sibling_variant = {};
+  const auto from = widen(std::string(profiles::variant_name(source)).c_str());
+  const auto to = widen(std::string(profiles::variant_name(target)).c_str());
+  notice = tr_format(L"{0} now starts from {1}'s setup and is selected.", {to, from});
+  build_controls();
+  return true;
 }
 // Copies the selected set-up aircraft to the aircraft loaded now (another
 // preset of it, say), saves it and selects it, so it does not start again.
@@ -5771,6 +5813,7 @@ void copy_setup_variant(HWND hwnd) {
     publish(next);
   }
   saved_variant = {};
+  sibling_variant = {};
   fill_saved_list(hwnd);
   SetDlgItemTextW(hwnd, 803, tr_format(L"{0} now starts from {1}'s setup and is selected.", {to, from}).c_str());
 }
@@ -6409,10 +6452,10 @@ bool guided_setup(const win::Status& sample) {
     guided_for = loaded;
   return guided_for != 0;
 }
-// What Home offers for the aircraft: nothing, Set up this aircraft (1) or
-// Choose displays (2).
+// What Home offers for the aircraft: nothing, Set up this aircraft (1),
+// Choose displays (2), or Copy setup from a saved sibling (3).
 int home_action(const win::Status& sample) {
-  return unsupported_aircraft(sample) ? 1 : displays_to_choose(sample) ? 2 : 0;
+  return unsupported_aircraft(sample) ? (!family_sibling(sample).empty() ? 3 : 1) : displays_to_choose(sample) ? 2 : 0;
 }
 // What the pages were last built for, so a change of any rebuilds them.
 bool built_with_displays{}, built_guided{};
@@ -6482,10 +6525,13 @@ void build_controls() {
   if (page == OverviewPage) {
     // The status card: what to do about an aircraft that needs setting up,
     // then Connect.
-    const bool needs_setup = built_home_action == 1, needs_displays = built_home_action == 2;
+    const bool needs_setup = built_home_action == 1, needs_displays = built_home_action == 2, needs_copy = built_home_action == 3;
     button(tr(win::connection_button_label(connection_requested.load(std::memory_order_acquire))), 241, 838, HomeStatusTop + 20, 120, 36);
-    if (needs_setup || needs_displays)
-      button(needs_setup ? tr(L"Set up this aircraft") : tr(L"Choose displays"), HomeActionId, 628, HomeStatusTop + 20, 200, 36);
+    if (needs_setup || needs_displays || needs_copy)
+      button(needs_copy    ? tr(L"Copy setup")
+             : needs_setup ? tr(L"Set up this aircraft")
+                           : tr(L"Choose displays"),
+             HomeActionId, 628, HomeStatusTop + 20, 200, 36);
     // The aircraft's card: which aircraft, its sections, and the saved ones.
     HWND combo = child(L"COMBOBOX", L"", 210, 42, HomeAircraftTop + 10, 250, 340, CBS_DROPDOWNLIST | WS_VSCROLL);
     center_combo(combo, HomeAircraftTop + 10, 36);
@@ -6887,10 +6933,12 @@ struct AlertView {
   RECT primary_rect{}, secondary_rect{};
   int body_height{};
 } alert_view;
+std::uint64_t sibling_prompted_for{}, sibling_alert_for{};
 void close_alert() {
   if (alert_view.window)
     DestroyWindow(alert_view.window);
   alert_view.window = nullptr;
+  sibling_alert_for = 0;
 }
 void draw_alert_button(HDC dc, const RECT& r, const std::wstring& label, bool primary) {
   ButtonLook look;
@@ -7038,6 +7086,40 @@ void prompt_choose_displays() {
                open_step(0);
              });
 }
+// Once per session for a newly loaded variant without its own setup, offer to
+// copy the closest saved sibling from the same airplane family without stealing
+// focus from the simulator.
+void prompt_copy_sibling() {
+  win::Status sample;
+  {
+    const std::lock_guard lock(app_mutex);
+    sample = status;
+  }
+  const auto target = loaded_variant(sample);
+  const auto hash = target[0] ? std::max<std::uint64_t>(2, variant_hash(target)) : 0;
+  if (sibling_alert_for && alert_view.window && (!unsupported_aircraft(sample) || hash != sibling_alert_for))
+    close_alert();
+  if (preview_ui || alert_view.window || !unsupported_aircraft(sample) || !target[0])
+    return;
+  const auto now = GetTickCount64();
+  if (saved_layout(target, now) || guided_candidate != hash || now < guided_candidate_since ||
+      now - guided_candidate_since < GuidedHoldMs || sibling_prompted_for == hash)
+    return;
+  const auto source = family_sibling(sample);
+  if (source.empty())
+    return;
+  const auto from = widen(std::string(profiles::variant_name(source)).c_str());
+  const auto to = widen(std::string(profiles::variant_name(target.data())).c_str());
+  sibling_prompted_for = hash;
+  show_alert(tr(L"Copy saved setup"),
+             tr_format(L"{0} is not set up yet, but {1} from the same aircraft is. Copy its displays, cameras and guides?", {to, from}),
+             tr(L"Copy setup"), tr(L"Later"), [source, target_key = std::string(target.data())] {
+               sibling_alert_for = 0;
+               apply_copied_variant(source, target_key);
+             });
+  if (alert_view.window)
+    sibling_alert_for = hash;
+}
 // Tray and Menu: Language. Unfinished fields are kept as a page change keeps
 // them, then the controls are made again in the new language. Open windows
 // other than Settings change when they are next opened or painted.
@@ -7160,6 +7242,7 @@ void draw_page(HDC dc) {
     const auto s = draft();
     const auto* profile = profiles::find(s.profile);
     const bool choose = !unsupported && displays_to_choose(sample);
+    const auto sibling = unsupported ? family_sibling(sample) : std::string();
     // The status card: one sentence for what is happening, one line for
     // what to do about it, and its buttons (build_controls).
     // A change that cannot finish lists no displays either: the bridge's own
@@ -7186,7 +7269,9 @@ void draw_page(HDC dc) {
         : inactive && package_conflict() ? std::wstring(tr(L"Another add-on's cockpit page stops Taxi Cam recognising your displays."))
         : inactive             ? std::wstring(tr(L"Display package not active. Restart the simulator, or run the installer again."))
         : change_paused        ? bridge_line
-        : unsupported          ? std::wstring(tr(L"Set it up once: choose its displays, then aim its cameras."))
+        : unsupported          ? (!sibling.empty() ? tr_format(L"Copy {0}'s setup, or set this aircraft up yourself.",
+                                                               {widen(std::string(profiles::variant_name(sibling)).c_str())})
+                                                   : std::wstring(tr(L"Set it up once: choose its displays, then aim its cameras.")))
         : choose               ? std::wstring(tr(L"After this update, choose this aircraft's displays again in Displays."))
         : late_empty_pfds      ? std::wstring(tr(L"Waiting for cockpit displays to be drawn. Restart Flight only if the list stays empty."))
         : !bridge_line.empty() ? bridge_line
@@ -8775,6 +8860,7 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
       auto_profile();
       convert_legacy_displays();
       prompt_choose_displays();
+      prompt_copy_sibling();
       service_marks_package_notice();
       service_package_inactive_alert();
       service_lvar_bindings();
@@ -9068,6 +9154,29 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         return 0;
       }
       if (id == HomeActionId) {
+        win::Status sample;
+        {
+          const std::lock_guard lock(app_mutex);
+          sample = status;
+        }
+        if (home_action(sample) == 3) {
+          const auto source = family_sibling(sample);
+          const auto target = loaded_variant(sample);
+          if (!source.empty() && target[0]) {
+            const auto from = widen(std::string(profiles::variant_name(source)).c_str());
+            const auto to = widen(std::string(profiles::variant_name(target.data())).c_str());
+            const auto question = tr_format(
+                L"Copy {0}'s displays, cameras and guides to {1}?\n\nChoose Yes to copy it now, or No to set {1} up from scratch.",
+                {from, to});
+            const int choice = MessageBoxW(hwnd, question.c_str(), tr(L"Copy saved aircraft"), MB_YESNOCANCEL | MB_ICONQUESTION);
+            if (choice == IDYES) {
+              apply_copied_variant(source, target.data());
+              return 0;
+            }
+            if (choice != IDNO)
+              return 0;
+          }
+        }
         open_step(0);
         return 0;
       }
