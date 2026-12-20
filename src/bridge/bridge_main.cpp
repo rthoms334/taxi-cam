@@ -985,6 +985,17 @@ DWORD run_impl() {
   std::uint64_t applied_connection{}, pending_connection{};
   win::Status last_logged{};
   bool logged = false, last_connected = false, last_requested = false, last_degraded = false, halted_logged = false;
+  bool identity_panel_discovery = false, unknown_aircraft_discovery = false;
+  const auto update_panel_discovery = [&](const native_camera::AircraftIdentitySample& id, bool is_connected,
+                                          const win::Settings& current_settings, const profiles::AircraftProfile* active_profile) {
+    identity_panel_discovery = native_camera::next_panel_discovery(identity_panel_discovery, id);
+    unknown_aircraft_discovery = native_camera::next_unknown_aircraft(unknown_aircraft_discovery, id);
+    const bool track_panels =
+        identity_panel_discovery ||
+        (is_connected && (current_settings.panel_setup || (active_profile && profiles::lower_any_panel(*active_profile))));
+    const bool hold_backfill = unknown_aircraft_discovery || (is_connected && current_settings.panel_setup != 0);
+    win::set_panel_discovery(track_panels, hold_backfill);
+  };
   std::uint64_t logged_hook_failures{}, hook_failures_logged_ms{};
   std::uint32_t logged_boundary_chained{}, logged_boundary_pending{};
   StallHoldRelease hold_release;
@@ -1765,8 +1776,7 @@ DWORD run_impl() {
         // panel table is first observed once the flight has loaded, as on a
         // ready flight, so the late-creation rule keeps the same meaning.
         const auto* lower_profile = profiles::find(pending_profile);
-        win::set_panel_discovery(native_camera::next_panel_discovery(win::panel_discovery(), identity) ||
-                                 (connected && (settings.panel_setup || (lower_profile && profiles::lower_any_panel(*lower_profile)))));
+        update_panel_discovery(identity, connected, settings, lower_profile);
         pending.panel_discovery = win::panel_discovery();
         const bool discovering = pending.panel_discovery && transition_session.flight_loaded;
         if (discovering)
@@ -2423,9 +2433,9 @@ DWORD run_impl() {
     status.lower_id = profile && profiles::own_lower_texture(*profile) ? targets[2] : 0;
     status.named_mask = win::named_target_mask();
     // The companion's aircraft setup also needs every panel texture tracked,
-    // and so does a placed lower display that may be any panel.
-    win::set_panel_discovery(native_camera::next_panel_discovery(win::panel_discovery(), identity) ||
-                             (connected && (settings.panel_setup || (profile && profiles::lower_any_panel(*profile)))));
+    // and so does a placed lower display that may be any panel. Only an
+    // unmatched aircraft or an open setup holds live backfill open.
+    update_panel_discovery(identity, connected, settings, profile);
     status.panel_discovery = win::panel_discovery();
     publish_panel_map(panel_identity, status);
     status.snapshot_serial = snapshot.serial;

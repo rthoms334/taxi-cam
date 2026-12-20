@@ -305,11 +305,14 @@ void service_render_boundary() noexcept;
 // discover_pfds routes them first; explicit choices and dead textures are
 // never overridden or kept.
 void set_named_targets(const std::array<std::uint64_t, MaxDisplaySides>& ids) noexcept;
-// Control thread. On while the loaded aircraft matches no profile: every panel
-// texture (multi-mip R8G8B8A8_UNORM render target) is then tracked like a
-// display, named by the panel table and available to snapshots. Textures that
-// already exist join through the live scan. Never routed or stamped.
-void set_panel_discovery(bool on) noexcept;
+// Control thread. `on` admits every panel texture (multi-mip R8G8B8A8_UNORM
+// render target) like a display, named by the panel table and available to
+// snapshots (for unmatched aircraft, set-up aircraft, Displays setup, and a
+// pilot pair's placed lower display). `hold_backfill` keeps the live texture
+// scan open indefinitely when there is no closed display set (unmatched
+// aircraft or Displays setup open); clearing it lets backfill end once the
+// profile's displays are ready.
+void set_panel_discovery(bool on, bool hold_backfill) noexcept;
 bool panel_discovery() noexcept;
 // Display texture snapshot for PFD routing. Control thread only. Replaces any
 // earlier request, then copies the tracked display texture's base mip into a

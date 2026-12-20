@@ -444,13 +444,19 @@ int main() {
   assert(!native_camera::next_panel_discovery(true, identity.sample(1100)));
   assert(native_camera::next_panel_discovery(true, identity.sample(4001)));
   assert(!native_camera::next_panel_discovery(false, identity.sample(4001)));
+  assert(!native_camera::next_unknown_aircraft(false, identity.sample(1100)));
+  assert(!native_camera::next_unknown_aircraft(true, identity.sample(1100)));
+  assert(native_camera::next_unknown_aircraft(true, identity.sample(4001)));
+  assert(!native_camera::next_unknown_aircraft(false, identity.sample(4001)));
   {
     native_camera::AircraftIdentitySample unknown;
     unknown.fresh = true;
     std::strcpy(unknown.path.data(), "SimObjects\\Airplanes\\Asobo_B787_10\\aircraft.CFG");
     assert(native_camera::next_panel_discovery(false, unknown));
+    assert(native_camera::next_unknown_aircraft(false, unknown));
     unknown.path[0] = '\0';
     assert(!native_camera::next_panel_discovery(true, unknown));
+    assert(!native_camera::next_unknown_aircraft(true, unknown));
   }
   native_camera::AutoProfileSelection selection;
   assert(!selection.observe(2, 1000));
