@@ -8,6 +8,9 @@
           "title": "Copy a setup between variants",
           "text": "When you load a new variant of an aircraft you already set up, Taxi Cam offers to copy your displays, cameras and guides from the closest saved variant in one click."
         }
+      ],
+      "fixes": [
+        "The size readout in the Display area window now sits below the display picture instead of covering the lower edge of the adjustment area."
       ]
     },
     {
