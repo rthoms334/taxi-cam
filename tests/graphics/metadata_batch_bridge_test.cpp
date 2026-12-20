@@ -1489,10 +1489,132 @@ void state_hook_lookup_checks() {
   std::puts("PASS state-hook lookup: cached hits, stale recording, retired and expired lists, contended recording, lookup flags.");
 }
 
+void reset_endpoint_probe_checks() {
+  namespace re = taxi_camera::standalone::reset_endpoint;
+  constexpr std::uintptr_t native_base = 0x10000000ull;
+  constexpr std::uintptr_t native_end = 0x10010000ull;
+  constexpr std::uintptr_t relay_base = 0x20000000ull;
+  constexpr std::uintptr_t foreign_base = 0x30000000ull;
+  constexpr std::uintptr_t foreign_end = 0x30010000ull;
+  std::unordered_map<std::uintptr_t, std::vector<std::uint8_t>> mem;
+  const auto put = [&](std::uintptr_t addr, std::initializer_list<std::uint8_t> bytes) { mem[addr].assign(bytes.begin(), bytes.end()); };
+  const auto put_u64 = [&](std::uintptr_t addr, std::uint64_t v) {
+    std::vector<std::uint8_t> bytes(8);
+    std::memcpy(bytes.data(), &v, 8);
+    mem[addr] = std::move(bytes);
+  };
+  const auto is_native = [&](const void* p) noexcept {
+    const auto a = reinterpret_cast<std::uintptr_t>(p);
+    return a >= native_base && a < native_end;
+  };
+  const auto is_image = [&](const void* p) noexcept {
+    const auto a = reinterpret_cast<std::uintptr_t>(p);
+    return (a >= native_base && a < native_end) || (a >= foreign_base && a < foreign_end);
+  };
+  const auto read_mem = [&](const void* p, void* out, std::size_t n) noexcept {
+    const auto addr = reinterpret_cast<std::uintptr_t>(p);
+    for (const auto& [base, data] : mem) {
+      if (addr >= base && addr + n <= base + data.size()) {
+        std::memcpy(out, data.data() + (addr - base), n);
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto p_at = [](std::uintptr_t a) { return reinterpret_cast<const void*>(a); };
+
+  // 1. Clean native function prologue.
+  put(native_base + 0x100, {0x48, 0x89, 0x5C, 0x24, 0x08});
+  auto r = re::inspect(p_at(native_base + 0x100), is_native, is_image, read_mem);
+  require(r.verified && r.kind == re::Kind::native && r.owner_address == p_at(native_base + 0x100), "Clean native Reset passes");
+
+  // 2. Internal E9 jump within native D3D12.
+  put(native_base + 0x200, {0xE9, 0xFB, 0x00, 0x00, 0x00});  // -> native_base + 0x300
+  put(native_base + 0x300, {0x40, 0x53, 0x48, 0x83});
+  r = re::inspect(p_at(native_base + 0x200), is_native, is_image, read_mem);
+  require(r.verified && r.kind == re::Kind::native && r.owner_address == p_at(native_base + 0x300), "Internal native D3D12 thunk passes");
+
+  // 3. EB short jump -> E9 -> foreign DLL.
+  put(native_base + 0x400, {0xEB, 0x0E});  // -> native_base + 0x410
+  {
+    const std::int32_t rel = static_cast<std::int32_t>(foreign_base + 0x120 - (native_base + 0x415));
+    std::uint8_t b[5]{0xE9};
+    std::memcpy(b + 1, &rel, 4);
+    mem[native_base + 0x410].assign(b, b + 5);
+  }
+  r = re::inspect(p_at(native_base + 0x400), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(foreign_base + 0x120),
+          "EB -> E9 detour resolves foreign DLL owner");
+
+  // 4. MinHook 64-bit relay: E9 in D3D12 -> non-image FF 25 [rip+0] -> foreign DLL.
+  {
+    const std::int32_t rel = static_cast<std::int32_t>(relay_base - (native_base + 0x505));
+    std::uint8_t b[5]{0xE9};
+    std::memcpy(b + 1, &rel, 4);
+    mem[native_base + 0x500].assign(b, b + 5);
+  }
+  put(relay_base, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+  put_u64(relay_base + 6, foreign_base + 0x8A89);
+  r = re::inspect(p_at(native_base + 0x500), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(foreign_base + 0x8A89),
+          "MinHook FF 25 relay resolves foreign DLL owner");
+
+  // 5. mov rax, imm64; jmp rax -> foreign DLL.
+  {
+    std::uint8_t b[12]{0x48, 0xB8};
+    const std::uint64_t target = foreign_base + 0x2222;
+    std::memcpy(b + 2, &target, 8);
+    b[10] = 0xFF;
+    b[11] = 0xE0;
+    mem[native_base + 0x600].assign(b, b + 12);
+  }
+  r = re::inspect(p_at(native_base + 0x600), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(foreign_base + 0x2222),
+          "mov rax; jmp rax detour resolves foreign DLL owner");
+
+  // 6. mov r11, imm64; jmp r11 -> foreign DLL.
+  {
+    std::uint8_t b[13]{0x49, 0xBB};
+    const std::uint64_t target = foreign_base + 0x3333;
+    std::memcpy(b + 2, &target, 8);
+    b[10] = 0x41;
+    b[11] = 0xFF;
+    b[12] = 0xE3;
+    mem[native_base + 0x700].assign(b, b + 13);
+  }
+  r = re::inspect(p_at(native_base + 0x700), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(foreign_base + 0x3333),
+          "mov r11; jmp r11 detour resolves foreign DLL owner");
+
+  // 7. Direct foreign vtable slot.
+  r = re::inspect(p_at(foreign_base + 0x4444), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::vtable_hook && r.owner_address == p_at(foreign_base + 0x4444),
+          "Foreign vtable override reports vtable kind and owner");
+
+  // 8. Jump cycle (EB FE) fails closed without looping.
+  put(native_base + 0x800, {0xEB, 0xFE});
+  r = re::inspect(p_at(native_base + 0x800), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(native_base + 0x800), "Self-jump cycle fails closed");
+
+  // 9. Unreadable bytes fail closed.
+  r = re::inspect(p_at(native_base + 0x900), is_native, is_image, read_mem);
+  require(!r.verified && r.kind == re::Kind::detour && r.owner_address == p_at(native_base + 0x900), "Unreadable entry bytes fail closed");
+
+  // 10. Real guarded memory read helper.
+  const std::uint8_t sample[]{0x48, 0x89, 0x5C, 0x24};
+  std::uint8_t copy[4]{};
+  require(re::read_guarded_bytes(sample, copy, sizeof(copy)) && std::memcmp(sample, copy, sizeof(copy)) == 0,
+          "read_guarded_bytes reads committed stack bytes");
+  require(!re::read_guarded_bytes(nullptr, copy, sizeof(copy)), "read_guarded_bytes rejects null address");
+  std::puts(
+      "PASS Reset endpoint probe: native, internal thunk, EB/E9, MinHook FF 25, mov/jmp, vtable override, cycle and unreadable guards.");
+}
+
 int main() {
   namespace win = taxi_camera::standalone;
   namespace boundary = taxi_camera::engine_hook::render_boundary;
   try {
+    reset_endpoint_probe_checks();
     contended_admission_checks();
     state_hook_lookup_checks();
     state_reentry_checks();

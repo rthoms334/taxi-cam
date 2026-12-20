@@ -118,6 +118,16 @@ void launcher_log_checks(const std::wstring& directory) {
               log.find(L"error=1223 phase=bridge_start") != std::wstring::npos &&
               log.find(L"start_wait_observed=0 start_wait=0x00000102 start_wait_error=0 start_cancelled=1") != std::wstring::npos,
           "Written diagnostics preserve failed versus cancelled startup waits");
+  const LaunchResult conflict{false,
+                              ERROR_NOT_SUPPORTED,
+                              L"Another graphics add-on ({0}) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS.",
+                              false,
+                              {L"renodx-dlss.addon64"}};
+  log_launch(directory, 99, conflict, trace);
+  log = read_small_text_file(directory + L"\\launcher.log");
+  require(
+      log.find(L"Another graphics add-on (renodx-dlss.addon64) conflicts") != std::wstring::npos && log.find(L"{0}") == std::wstring::npos,
+      "Launcher log formats conflict message placeholders with the add-on module name");
   require(exception_exit_code(0xC00000FD) && exception_exit_code(0xC0000005) && !exception_exit_code(0) &&
               !exception_exit_code(ERROR_BAD_ENVIRONMENT) && !exception_exit_code(0x80000003) && !exception_exit_code(ERROR_ALREADY_EXISTS),
           "A start thread that ended with an exception code is a simulator crash, not a bridge refusal");
@@ -357,8 +367,26 @@ void dual_install_checks(const std::wstring& original, const std::wstring& alias
 }
 }  // namespace
 
+void conflicting_addon_checks() {
+  using namespace taxi_camera::standalone;
+  require(is_conflicting_addon_name(L"renodx-dlss.addon64"), "Matches renodx-dlss.addon64");
+  require(is_conflicting_addon_name(L"RENODX-DLSS.ADDON64"), "Matches renodx-dlss.addon64 case-insensitively");
+  require(is_conflicting_addon_name(L"C:\\MSFS\\Content\\renodx-dlss5.addon64"), "Matches renodx-dlss5.addon64 with full path");
+  require(is_conflicting_addon_name(L"addons/renodx-dlss.addon64"), "Matches renodx-dlss.addon64 with forward slash path");
+  require(!is_conflicting_addon_name(L"renodx-hdr.addon64"), "Does not match generic RenoDX HDR add-ons");
+  require(!is_conflicting_addon_name(L"ReShade64.dll"), "Does not match ReShade64.dll");
+  require(!is_conflicting_addon_name(L"dxgi.dll"), "Does not match dxgi.dll");
+  require(!is_conflicting_addon_name(L"capture.dll"), "Does not match capture.dll");
+  require(!is_conflicting_addon_name(L""), "Does not match empty string");
+  require(!is_conflicting_addon_name(nullptr), "Does not match null string");
+  const std::vector<Module> clean{{L"FlightSimulator2024.exe", L"", 0, 0}, {L"dxgi.dll", L"", 0, 0}, {L"renodx-hdr.addon64", L"", 0, 0}};
+  require(find_conflicting_addon(clean).empty(), "Clean inventory reports no conflicting add-on");
+  const std::vector<Module> dirty{{L"dxgi.dll", L"", 0, 0}, {L"renodx-dlss.addon64", L"", 0, 0}};
+  require(find_conflicting_addon(dirty) == L"renodx-dlss.addon64", "Dirty inventory returns conflicting add-on name");
+}
 int main() {
   try {
+    conflicting_addon_checks();
     module_checks();
     loader_wait_checks();
     using taxi_camera::standalone::same_path;

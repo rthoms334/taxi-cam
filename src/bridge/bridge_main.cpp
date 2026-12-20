@@ -795,9 +795,27 @@ DWORD run_impl() {
     log_status(status, capture_detail);
   }
   log_status(status, "Native graphics initialization started.");
+  const auto log_reset_endpoint = [&](const win::GraphicsStatus& graphics) {
+    if (!graphics.reset_endpoint_module || !graphics.reset_endpoint_module[0])
+      return;
+    char reset_detail[256];
+    std::snprintf(reset_detail, sizeof(reset_detail),
+                  "Command-list Reset endpoint: module=%s location=%s native=%u hook=%s device_proxied=%u", graphics.reset_endpoint_module,
+                  graphics.reset_endpoint_location, graphics.reset_forward_verified ? 1u : 0u, graphics.reset_endpoint_kind,
+                  graphics.device_proxied ? 1u : 0u);
+    log_status(status, reset_detail);
+  };
   if (!win::initialize_graphics()) {
     const auto graphics = win::graphics_status();
-    std::snprintf(status.message, sizeof(status.message), "Native graphics refused: %s", graphics.error);
+    log_reset_endpoint(graphics);
+    if (std::strcmp(graphics.error, "conflicting_addon_loaded") == 0 && graphics.conflicting_addon[0]) {
+      std::snprintf(status.message, sizeof(status.message),
+                    "Another graphics add-on (%s) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS.",
+                    graphics.conflicting_addon);
+    } else {
+      std::snprintf(status.message, sizeof(status.message), "Native graphics refused: %s", graphics.error);
+    }
+    status.startup_refused = 1;
     status.hook_failures = graphics.hook_failures;
     status.heartbeat = GetTickCount64();
     if (mailbox.lock(100)) {
@@ -815,6 +833,7 @@ DWORD run_impl() {
                   "Command-list Close endpoint: module=%s location=%s native=%u device_proxied=%u", graphics.close_endpoint_module,
                   graphics.close_endpoint_location, graphics.queue_close_verified ? 1u : 0u, graphics.device_proxied ? 1u : 0u);
     log_status(status, endpoint_detail);
+    log_reset_endpoint(graphics);
   }
   const auto key = win::graphics_status().device;
   wchar_t gpu_timing_option[2]{};
@@ -1836,7 +1855,8 @@ DWORD run_impl() {
             std::memcpy(waiting_type.data(), pending.aircraft_type, waiting_type.size());
             std::memcpy(waiting_path.data(), pending.aircraft_path, waiting_path.size());
             char identity_detail[768];
-            std::snprintf(identity_detail, sizeof(identity_detail), "Aircraft identity: session=%llu detected=%u fresh=%u type=%.255s path=%.259s",
+            std::snprintf(identity_detail, sizeof(identity_detail),
+                          "Aircraft identity: session=%llu detected=%u fresh=%u type=%.255s path=%.259s",
                           static_cast<unsigned long long>(session_epoch), identity.detected_profile, identity.fresh, identity.type.data(),
                           identity.path.data());
             log_status(pending, identity_detail);
@@ -3054,11 +3074,11 @@ DWORD run_impl() {
       char cadence_detail[384];
       std::snprintf(cadence_detail, sizeof(cadence_detail),
                     "Feed cadence: activations=%llu/%llu/%llu accepted=%llu/%llu/%llu stale=%llu rate=%u updates=%llu",
-                    static_cast<unsigned long long>(scene.activation_counts[0]), static_cast<unsigned long long>(scene.activation_counts[1]),
-                    static_cast<unsigned long long>(scene.activation_counts[2]),
-                    static_cast<unsigned long long>(output.accepted_frames[0]), static_cast<unsigned long long>(output.accepted_frames[1]),
-                    static_cast<unsigned long long>(output.accepted_frames[2]), static_cast<unsigned long long>(output.stale_frames), rate,
-                    static_cast<unsigned long long>(scene.updates));
+                    static_cast<unsigned long long>(scene.activation_counts[0]),
+                    static_cast<unsigned long long>(scene.activation_counts[1]),
+                    static_cast<unsigned long long>(scene.activation_counts[2]), static_cast<unsigned long long>(output.accepted_frames[0]),
+                    static_cast<unsigned long long>(output.accepted_frames[1]), static_cast<unsigned long long>(output.accepted_frames[2]),
+                    static_cast<unsigned long long>(output.stale_frames), rate, static_cast<unsigned long long>(scene.updates));
       log_status(status, cadence_detail);
       if (!logged || status.active_profile != last_logged.active_profile || std::strcmp(status.aircraft_type, last_logged.aircraft_type) ||
           std::strcmp(status.aircraft_path, last_logged.aircraft_path)) {

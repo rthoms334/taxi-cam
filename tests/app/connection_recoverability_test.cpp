@@ -6,6 +6,7 @@
 #endif
 #include "../../src/app/connection_recoverability.hpp"
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -84,6 +85,16 @@ int main() {
             "Stale or equal heartbeat cannot re-arm recovery");
     require(heartbeat_confirms_bridge(1001, 1000), "Newer heartbeat confirms bridge health after recovery");
     require(!heartbeat_confirms_bridge(0, 0), "Missing heartbeat does not confirm the bridge");
+    Status refused_sample{};
+    require(!bridge_startup_refused(refused_sample), "Zero heartbeat is not a bridge startup refusal");
+    refused_sample.heartbeat = 1234;
+    require(!bridge_startup_refused(refused_sample), "Empty message is not a bridge startup refusal");
+    std::strcpy(refused_sample.message, "Another graphics add-on (renodx-dlss.addon64) conflicts.");
+    require(!bridge_startup_refused(refused_sample), "Mid-session failure without startup_refused is not a startup refusal");
+    refused_sample.startup_refused = 1;
+    require(bridge_startup_refused(refused_sample), "Explicit startup_refused with heartbeat and message reports startup refusal");
+    refused_sample.graphics_ready = 1;
+    require(!bridge_startup_refused(refused_sample), "Ready graphics status is not a startup refusal");
 
     ConnectCommandQueue queue;
     require(!queue.pending(), "Queue starts empty");

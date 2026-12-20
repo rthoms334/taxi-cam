@@ -4,8 +4,26 @@
 #include "../shared/rotating_log.hpp"
 #include <cstdio>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace taxi_camera::standalone {
+inline std::wstring format_launch_message(std::wstring_view pattern, const std::vector<std::wstring>& args) {
+  std::wstring result;
+  result.reserve(pattern.size() + 32);
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == L'{' && i + 2 < pattern.size() && pattern[i + 1] >= L'0' && pattern[i + 1] <= L'9' && pattern[i + 2] == L'}') {
+      const auto index = static_cast<std::size_t>(pattern[i + 1] - L'0');
+      if (index < args.size()) {
+        result += args[index];
+        i += 2;
+        continue;
+      }
+    }
+    result += pattern[i];
+  }
+  return result;
+}
 inline void append_launcher_log(const std::wstring& directory, const std::wstring& line) noexcept {
   try {
     if (directory.empty() || line.empty() || line.size() > MaxLogRecordBytes)
@@ -49,7 +67,7 @@ inline void log_launch(const std::wstring& directory, DWORD pid, const LaunchRes
                   trace.loader_wait.error, unsigned(trace.loader_wait.cancelled), unsigned(trace.start_wait.observed),
                   trace.start_wait.result, trace.start_wait.error, unsigned(trace.start_wait.cancelled), trace.start_thread_result,
                   trace.start_result_error);
-    append_launcher_log(directory, std::wstring(prefix) + result.message + L"\r\n");
+    append_launcher_log(directory, std::wstring(prefix) + format_launch_message(result.message, result.message_args) + L"\r\n");
   } catch (...) {
   }
 }

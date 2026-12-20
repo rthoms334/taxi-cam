@@ -9,6 +9,7 @@
 #include <cwctype>
 #include <string>
 #include <vector>
+#include "../shared/conflicting_addons.hpp"
 #include "../shared/ui_text.hpp"
 #include "module_inventory.hpp"
 
@@ -358,7 +359,14 @@ struct LaunchResult {
   // Only a preflight read can be retried. Once a remote load/start may have
   // begun, every result remains terminal for this companion session.
   bool retry_before_load = false;
+  std::vector<std::wstring> message_args{};
 };
+inline std::wstring find_conflicting_addon(const std::vector<Module>& inventory) {
+  for (const auto& m : inventory)
+    if (is_conflicting_addon_name(m.name.c_str()))
+      return m.name;
+  return {};
+}
 struct LoaderWaitResult {
   DWORD result = WAIT_TIMEOUT, error = ERROR_SUCCESS;
   bool observed = false, cancelled = false;
@@ -509,6 +517,12 @@ inline LaunchResult load_bridge(DWORD pid,
     if (same_path(m.path, dll))
       bridge = m;
   }
+  if (const auto conflict = find_conflicting_addon(inventory); !conflict.empty())
+    return {false,
+            ERROR_NOT_SUPPORTED,
+            ui_text(L"Another graphics add-on ({0}) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS."),
+            false,
+            {conflict}};
   if (!main.base || !amd64_image(process, main))
     return {false, ERROR_BAD_EXE_FORMAT, ui_text(L"Waiting for readable, valid MSFS executable headers."), true};
   if (!bridge.base) {
@@ -558,6 +572,12 @@ inline LaunchResult load_bridge(DWORD pid,
     if (!bridge.base)
       return {false, ERROR_MOD_NOT_FOUND,
               ui_text(L"The bridge was not found after Windows loading completed. See launcher.log for details.")};
+    if (const auto conflict = find_conflicting_addon(inventory); !conflict.empty())
+      return {false,
+              ERROR_NOT_SUPPORTED,
+              ui_text(L"Another graphics add-on ({0}) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS."),
+              false,
+              {conflict}};
   }
   // LoadLibraryW returns an HMODULE; its thread exit code retains only the low
   // 32 bits. Record it as a diagnostic, never use it as a module address or a

@@ -21,6 +21,14 @@ This follows [ReShade 6.8's `Close` implementation](https://github.com/crosire/r
 
 The bridge pins its device and hook modules for the process lifetime. Arbitrary injector order, injecting/reloading ReShade after graphics initialization and live hook replacement have not been validated. Restart MSFS after changing the graphics-injector setup; restarting only the companion does not unload or reinstall the bridge already inside MSFS.
 
+## Conflicting Reset hooks
+
+Issue [#235](https://github.com/rthoms334/taxi-cam/issues/235) captured repeated `0xc00000fd` stack overflows between Taxi Cam's `ID3D12GraphicsCommandList::Reset` hook and `renodx-dlss.addon64` after about 10 seconds (over 15,000 `Reset` calls succeeded before the loop began).
+
+Before installing any D3D12 hook (pre-load and post-load in the launcher, and before hook installation in `initialize_graphics()`), Taxi Cam checks for the known conflicting RenoDX DLSS 5 add-ons (`renodx-dlss.addon64` and `renodx-dlss5.addon64`; generic RenoDX HDR add-ons and other tools are not blocked). When one of those modules is loaded, Taxi Cam refuses graphics startup without patching any vtable slot and sets `Status::startup_refused = 1`: the header and tray flyout show `Cameras are not running`, while Home shows the refusal message naming the conflicting add-on without entering the stale-heartbeat retry loop.
+
+As an observe-only diagnostic (it does not refuse attach, so compatible mods that hook `Reset` once are not blocked), `bridge.log` also records `Command-list Reset endpoint: module=… location=… native=… hook=… device_proxied=…` using `VirtualQuery` plus `ReadProcessMemory(GetCurrentProcess(), …)` and decoding `EB`, `E9`, `FF 25`, `48 B8…FF E0/50 C3` and `49 BB/BA…41 FF E3/E2` up to four hops (including 64-bit relay stubs). `native=1` means no recognised entry jump was found at attach time; unrecognised detour encodings and hooks installed after attach are not detected. Local tests cover the endpoint jump decoder, module matching and clean native D3D12 validation on this machine; live MSFS behaviour with `renodx-dlss.addon64` loaded remains unverified locally.
+
 ## Frame generation and ReShade add-ons
 
 Issue [#27](https://github.com/rthoms334/taxi-cam/issues/27) is a presentation deadlock with ReShade **MFG Unlock** (DLSS-G multi-frame override) and similar frame-generation helpers. Those add-ons submit extra command lists on the same native queue from a helper thread while Present is still inside the application's `ExecuteCommandLists`. Taxi Cam must not hold that queue's submit lock across another thread's submit: a waiter there blocks DXGI and freezes the simulator.

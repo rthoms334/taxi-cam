@@ -29,9 +29,11 @@
 #include "../graphics/write_budget.hpp"
 #include "../hooks/render_boundary_observer.hpp"
 #include "../shared/bounded_lock.hpp"
+#include "../shared/conflicting_addons.hpp"
 #include "../shared/hook_timing.hpp"
 #include "../shared/lock_hold_stats.hpp"
 #include "native_hooks.hpp"
+#include "reset_endpoint_probe.hpp"
 #include "root_layout.hpp"
 
 namespace taxi_camera::standalone {
@@ -459,6 +461,11 @@ struct Registry {
   // native endpoint proof fails. Basename only: logs are shared publicly.
   char close_endpoint_module[64]{};
   const char* close_endpoint_location = "unknown";
+  bool reset_forward_verified = false;
+  char reset_endpoint_module[64]{};
+  const char* reset_endpoint_location = "unknown";
+  const char* reset_endpoint_kind = "unknown";
+  char conflicting_addon[64]{};
   bool device_proxied{};
   std::atomic<std::uint64_t> preferred_copy_attempts{}, preferred_copy_stamps{}, preferred_copy_no_proof{};
   std::atomic<const char*> preferred_copy_reason{"not_attempted"};
@@ -3820,16 +3827,18 @@ bool native_close_endpoint(const void* address) noexcept {
   return owner == GetModuleHandleW(L"D3D12Core.dll") || owner == GetModuleHandleW(L"d3d12.dll") ||
          owner == GetModuleHandleW(L"D3D12SDKLayers.dll");
 }
-// Names the module behind the saved Close forward without changing the proof
+// Names the module behind a hook or forward address without changing the proof
 // above. Location separates a system DLL from a same-named injector DLL, such
 // as an application-folder dxgi.dll.
-void describe_close_endpoint(Registry& r, const void* address) noexcept {
+void describe_endpoint(const void* address, char* module_out, std::size_t module_size, const char*& location_out) noexcept {
+  if (!module_out || !module_size)
+    return;
   HMODULE owner{};
   if (!image_region(address, true) ||
       !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           reinterpret_cast<LPCWSTR>(address), &owner)) {
-    std::snprintf(r.close_endpoint_module, sizeof(r.close_endpoint_module), "%s", "none");
-    r.close_endpoint_location = "non_image";
+    std::snprintf(module_out, module_size, "%s", "none");
+    location_out = "non_image";
     return;
   }
   // Long-path aware: an add-on DLL can live deeper than MAX_PATH. Heap, not
@@ -3839,19 +3848,22 @@ void describe_close_endpoint(Registry& r, const void* address) noexcept {
   wchar_t system[MAX_PATH]{};
   const DWORD length = path ? GetModuleFileNameW(owner, path.get(), path_capacity) : 0;
   if (!length || length >= path_capacity) {
-    std::snprintf(r.close_endpoint_module, sizeof(r.close_endpoint_module), "%s", "unknown");
+    std::snprintf(module_out, module_size, "%s", "unknown");
     return;
   }
   const wchar_t* slash = std::wcsrchr(path.get(), L'\\');
   const wchar_t* name = slash ? slash + 1 : path.get();
-  std::snprintf(r.close_endpoint_module, sizeof(r.close_endpoint_module), "%ls", name);
+  std::snprintf(module_out, module_size, "%ls", name);
   const UINT system_length = GetSystemDirectoryW(system, MAX_PATH);
   const auto directory_length = static_cast<std::size_t>(name - path.get());
-  r.close_endpoint_location =
+  location_out =
       system_length && system_length < MAX_PATH && directory_length == system_length + 1u &&
               CompareStringOrdinal(path.get(), static_cast<int>(system_length), system, static_cast<int>(system_length), TRUE) == CSTR_EQUAL
           ? "system"
           : "other";
+}
+void describe_close_endpoint(Registry& r, const void* address) noexcept {
+  describe_endpoint(address, r.close_endpoint_module, sizeof(r.close_endpoint_module), r.close_endpoint_location);
 }
 // Remember the state a display list actually left, including while the camera
 // is still off. Arming later can copy on a quiet Execute without waiting for
@@ -4683,8 +4695,6 @@ bool initialize_graphics(IUnknown* reported) noexcept {
     error("native_device10_required");
     return false;
   }
-  r.device = device;
-  device->AddRef();
   IUnknown* reported_identity{};
   if (reported && SUCCEEDED(reported->QueryInterface(IID_PPV_ARGS(&reported_identity))) && reported_identity) {
     IUnknown* native_identity{};
@@ -4694,25 +4704,63 @@ bool initialize_graphics(IUnknown* reported) noexcept {
     }
     reported_identity->Release();
   }
+  const auto release_allocator = [](ID3D12CommandAllocator* p) { p->Release(); };
+  const auto release_list = [](ID3D12GraphicsCommandList* p) {
+    p->Close();
+    p->Release();
+  };
+  const auto release_queue = [](ID3D12CommandQueue* p) { p->Release(); };
+  ID3D12CommandAllocator* raw_allocator{};
+  ID3D12GraphicsCommandList* raw_list{};
+  ID3D12CommandQueue* raw_queue{};
+  D3D12_COMMAND_QUEUE_DESC q{};
+  q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  if (FAILED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&raw_allocator)))) {
+    error("bootstrap_objects_failed");
+    return false;
+  }
+  std::unique_ptr<ID3D12CommandAllocator, decltype(release_allocator)> allocator_guard(raw_allocator, release_allocator);
+  if (FAILED(device->CreateCommandList(0, q.Type, raw_allocator, nullptr, IID_PPV_ARGS(&raw_list)))) {
+    error("bootstrap_objects_failed");
+    return false;
+  }
+  std::unique_ptr<ID3D12GraphicsCommandList, decltype(release_list)> list_guard(raw_list, release_list);
+  // Inspect ID3D12GraphicsCommandList::Reset before registering the device or
+  // modifying any vtable slot (observe-only so compatible mods that hook Reset
+  // once are not blocked), and refuse known conflicting DLSS 5 add-ons (issue
+  // #235).
+  void* reset_slot = (*reinterpret_cast<void***>(raw_list))[10];
+  const auto reset_check = reset_endpoint::inspect(
+      reset_slot, [](const void* p) noexcept { return native_close_endpoint(p); },
+      [](const void* p) noexcept { return image_region(p, true); },
+      [](const void* p, void* out, std::size_t n) noexcept { return reset_endpoint::read_guarded_bytes(p, out, n); });
+  r.reset_forward_verified = reset_check.verified;
+  r.reset_endpoint_kind = reset_endpoint::kind_name(reset_check.kind);
+  describe_endpoint(reset_check.owner_address, r.reset_endpoint_module, sizeof(r.reset_endpoint_module), r.reset_endpoint_location);
+  if (const wchar_t* conflict = loaded_conflicting_addon()) {
+    std::snprintf(r.conflicting_addon, sizeof(r.conflicting_addon), "%ls", conflict);
+    r.error = "conflicting_addon_loaded";
+    ++r.failures;
+    return false;
+  }
+  if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&raw_queue)))) {
+    error("bootstrap_objects_failed");
+    return false;
+  }
+  std::unique_ptr<ID3D12CommandQueue, decltype(release_queue)> queue_guard(raw_queue, release_queue);
   r.key = reinterpret_cast<std::uint64_t>(device);
   if (!scene_handoff().register_device(r.key) || !runtime::init_device(r.key, device)) {
     error("native_device_registration_failed");
     return false;
   }
+  r.device = device;
+  device->AddRef();
   r.rtv_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   r.dsv_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-  ID3D12CommandAllocator* allocator{};
-  ID3D12GraphicsCommandList* list{};
-  ID3D12CommandQueue* queue{};
-  D3D12_COMMAND_QUEUE_DESC q{};
-  q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-  if (FAILED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator))) ||
-      FAILED(device->CreateCommandList(0, q.Type, allocator, nullptr, IID_PPV_ARGS(&list))) ||
-      FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)))) {
-    error("bootstrap_objects_failed");
-    return false;
-  }
   // Bootstrap objects, modules and the device remain pinned. No runtime unload.
+  allocator_guard.release();
+  ID3D12GraphicsCommandList* list = list_guard.release();
+  ID3D12CommandQueue* queue = queue_guard.release();
   bool ok = hook_state(list);
   r.close_forward_verified = native_close_endpoint(list_close.original.load(std::memory_order_acquire));
   describe_close_endpoint(r, list_close.original.load(std::memory_order_acquire));
@@ -5017,6 +5065,11 @@ GraphicsStatus graphics_status() noexcept {
   result.queue_close_verified = r.close_forward_verified;
   result.close_endpoint_module = r.close_endpoint_module;
   result.close_endpoint_location = r.close_endpoint_location;
+  result.reset_forward_verified = r.reset_forward_verified;
+  result.reset_endpoint_module = r.reset_endpoint_module;
+  result.reset_endpoint_location = r.reset_endpoint_location;
+  result.reset_endpoint_kind = r.reset_endpoint_kind;
+  result.conflicting_addon = r.conflicting_addon;
   result.device_proxied = r.device_proxied;
   for (unsigned i = 0; i < result.queue_outcomes.size(); ++i)
     result.queue_outcomes[i] = r.queue_outcomes[i].load(std::memory_order_relaxed);

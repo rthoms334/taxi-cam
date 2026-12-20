@@ -1020,6 +1020,9 @@ void native_case(bool warp,
     require(endpoint.close_endpoint_module[0] && !std::strchr(endpoint.close_endpoint_module, '\\') &&
                 !std::strchr(endpoint.close_endpoint_module, '/'),
             "Close endpoint diagnostics name a module basename without its path");
+    require(endpoint.reset_forward_verified && endpoint.reset_endpoint_module[0] && !std::strchr(endpoint.reset_endpoint_module, '\\') &&
+                !std::strchr(endpoint.reset_endpoint_module, '/') && std::strcmp(endpoint.reset_endpoint_kind, "native") == 0,
+            "Reset endpoint diagnostics verify a clean native D3D12 entry");
   }
   require(win::initialize_graphics(native_device.get()) && win::initialize_graphics(device.get()),
           "Repeated initialization shares one native registry through either interface");
