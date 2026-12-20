@@ -12,7 +12,10 @@ inline constexpr Translation SimplifiedChineseTranslations[]{
     {L"Adapts to fps", L"随帧率调整"},
     {L"Aircraft detected. Its saved displays and calibration are active.", L"已识别机型。该机型保存的显示屏与校准已生效。"},
     {L"Aircraft profile selected. Reconnecting its cameras and displays.", L"已选择机型配置。正在重新连接其摄像头与显示屏。"},
-    {L"Every aircraft Taxi Cam has a setup for. Change one in Aircraft while it is loaded. Copy to this aircraft starts the aircraft loaded "
+    {L"Another graphics add-on ({0}) conflicts with Taxi Cam's Direct3D hook. Disable it and restart MSFS.",
+     L"另一个图形插件（{0}）与 Taxi Cam 的 Direct3D 挂钩冲突。请禁用它并重启 MSFS。"},
+    {L"Every aircraft Taxi Cam has a setup for. Change one in Aircraft while it is loaded. Copy to this aircraft starts the aircraft "
+     L"loaded "
      L"now from one you set up; Remove deletes one you set up.",
      L"Taxi Cam "
      L"已有设置的所有机型。载入某个机型后，可在「机型」中更改它。「复制到此机型」会以你设置的机型为起点设置当前载入的机型；「移除」会删除你"
@@ -34,7 +37,8 @@ inline constexpr Translation SimplifiedChineseTranslations[]{
     {L"How it works", L"工作方式"},
     {L"Start Microsoft Flight Simulator and load a flight.", L"启动 Microsoft Flight Simulator 并载入航班。"},
     {L"Taxi Cam connects by itself and finds your cockpit displays.", L"Taxi Cam 会自动连接并找到您的驾驶舱显示器。"},
-    {L"Press TAXI in the cockpit, or use the switches here, to show the cameras.", L"在驾驶舱按下 TAXI，或使用这里的开关，即可显示摄像头画面。"},
+    {L"Press TAXI in the cockpit, or use the switches here, to show the cameras.",
+     L"在驾驶舱按下 TAXI，或使用这里的开关，即可显示摄像头画面。"},
     {L"Simulator", L"模拟器"},
     {L"Cameras", L"摄像头"},
     {L"Camera tests", L"摄像头测试"},

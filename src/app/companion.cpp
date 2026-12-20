@@ -94,6 +94,7 @@ NotificationReader notification_reader;
 std::vector<SimEvent> pending_notifications;
 // Guarded by app_mutex. English, so the connection worker can set it; shown with text().
 win::UiMessage connection{ui_text(L"Waiting for Microsoft Flight Simulator 2024")};
+bool connection_refused{};  // Guarded by app_mutex; true after a terminal launch/mailbox refusal.
 std::atomic<bool> running{true};
 std::atomic<DWORD> simulator_pid{};
 HANDLE worker{}, show_event{}, singleton{};
@@ -448,6 +449,7 @@ void request_connection(win::ConnectCommand command) {
       win::apply_connection_command(current, command);
     if (disconnect) {
       status = {};
+      connection_refused = false;
       connection = ui_text(L"Disconnected. Choose Connect to enable the cameras again.");
       // Publish the stop immediately, including when the attach worker is still
       // waiting for a remote load. The worker uses the same settings lock.
@@ -7207,17 +7209,19 @@ void choose_language(const wchar_t* preference) {
 // The connection in a few words, with the colour of its dot: green once the
 // cockpit's displays are seen, the warning colour when they cannot be
 // recognised.
-std::pair<const wchar_t*, COLORREF> connection_state(const win::Status& sample) {
+std::pair<const wchar_t*, COLORREF> connection_state(const win::Status& sample, bool refused = false) {
   const bool has_displays = sample.candidate_count != 0 || sample.left_id != 0 || sample.right_id != 0 || sample.lower_id != 0;
   const bool unsupported = unsupported_aircraft(sample), inactive = package_inactive(sample);
-  const wchar_t* state = connection_disconnected.load(std::memory_order_acquire) ? tr(L"Disconnected")
-                         : !sample.graphics_ready                                ? tr(L"Waiting for the simulator")
-                         : inactive                                              ? tr(L"Taxi Cam can't recognise your displays")
-                         : unsupported                                           ? tr(L"This aircraft is not set up yet")
-                                                                                 : tr(L"Cameras ready");
-  const bool connected =
-      sample.graphics_ready && has_displays && !inactive && !unsupported && !connection_disconnected.load(std::memory_order_acquire);
-  return {state, inactive ? Warning : connected ? Ok : unsupported && sample.graphics_ready ? Accent : Faint};
+  const bool paused = connection_disconnected.load(std::memory_order_acquire);
+  const bool startup_refused = !paused && !sample.graphics_ready && (refused || win::bridge_startup_refused(sample));
+  const wchar_t* state = paused                   ? tr(L"Disconnected")
+                         : startup_refused        ? tr(L"Cameras are not running")
+                         : !sample.graphics_ready ? tr(L"Waiting for the simulator")
+                         : inactive               ? tr(L"Taxi Cam can't recognise your displays")
+                         : unsupported            ? tr(L"This aircraft is not set up yet")
+                                                  : tr(L"Cameras ready");
+  const bool connected = sample.graphics_ready && has_displays && !inactive && !unsupported && !paused;
+  return {state, startup_refused || inactive ? Warning : connected ? Ok : unsupported && sample.graphics_ready ? Accent : Faint};
 }
 void draw_page(HDC dc) {
   hit_areas.clear();
@@ -7235,10 +7239,12 @@ void draw_page(HDC dc) {
   rule(0, HeaderHeight, ClientWidth, 1);
   win::Status sample;
   std::wstring live;
+  bool refused_launch = false;
   {
     const std::lock_guard lock(app_mutex);
     sample = status;
     live = connection.text();
+    refused_launch = connection_refused;
   }
   const bool has_displays = sample.candidate_count != 0 || sample.left_id != 0 || sample.right_id != 0 || sample.lower_id != 0;
   // A translation can outgrow a line: it then steps down a font size, and
@@ -7259,7 +7265,7 @@ void draw_page(HDC dc) {
   text(dc, L"Taxi Cam", 66, 16, 104, 24, heading);
   rule(174, 18, 1, 20);
   if (page != OverviewPage) {
-    const auto [state, state_color] = connection_state(sample);
+    const auto [state, state_color] = connection_state(sample, refused_launch);
     const int state_room = 920 - 622 - 14;
     const HFONT state_font = fitting(state, state_room, small, small);
     SelectObject(dc, state_font);
@@ -7283,8 +7289,11 @@ void draw_page(HDC dc) {
     const bool late_empty_pfds = sample.graphics_ready && !has_displays && !unsupported && !change_paused;
     const bool manual = profile && profile->taxi_control == profiles::TaxiControl::manual_only;
     const bool paused = connection_disconnected.load(std::memory_order_acquire);
+    const bool bridge_refused = win::bridge_startup_refused(sample);
+    const bool startup_refused = !sample.graphics_ready && (refused_launch || bridge_refused);
     const auto bridge_line = sample.heartbeat ? widen(sample.message) : std::wstring();
-    const wchar_t* headline = paused ? tr(L"Cameras are paused")
+    const wchar_t* headline = paused            ? tr(L"Cameras are paused")
+                              : startup_refused ? tr(L"Cameras are not running")
                               : !sample.graphics_ready
                                   ? (simulator_pid.load() ? tr(L"Connecting to the simulator") : tr(L"Waiting for the simulator"))
                               : inactive        ? tr(L"Taxi Cam can't recognise your displays")
@@ -7295,6 +7304,7 @@ void draw_page(HDC dc) {
                                                 : tr(L"Cameras ready");
     const std::wstring advice =
         paused                           ? std::wstring(tr(L"Choose Connect to turn them back on."))
+        : bridge_refused                 ? bridge_line
         : !sample.graphics_ready         ? (!simulator_pid.load() && auto_connect.load(std::memory_order_acquire)
                                                 ? std::wstring(tr(L"Start Microsoft Flight Simulator. Taxi Cam connects by itself."))
                                                 : live)
@@ -7309,7 +7319,7 @@ void draw_page(HDC dc) {
         : !bridge_line.empty() ? bridge_line
         : s.follow_taxi && !manual ? std::wstring(tr(L"Press TAXI in the cockpit to show them, or use a display's switch."))
                                    : std::wstring(tr(L"Use a display's switch or its shortcut to show them."));
-    const bool trouble = inactive || change_paused;
+    const bool trouble = inactive || change_paused || startup_refused;
     const bool ready = sample.graphics_ready && has_displays && !trouble && !unsupported && !choose && !paused;
     const COLORREF mood = trouble ? Warning : ready ? Ok : unsupported || choose ? Accent : Faint;
     panel(dc, PageLeft, HomeStatusTop, PageWidth, HomeStatusHeight);
@@ -7758,9 +7768,11 @@ DWORD WINAPI connection_worker(void*) {
       mailbox.close();
       {
         const std::lock_guard lock(app_mutex);
-        if (!connection_disconnected.load(std::memory_order_acquire))
+        if (!connection_disconnected.load(std::memory_order_acquire)) {
+          connection_refused = false;
           connection = attached ? ui_text(L"Connect requested. Retrying bridge attach.")
                                 : ui_text(L"Connect requested. Waiting for Microsoft Flight Simulator 2024.");
+        }
       }
       PostMessageW(window, StatusMessage, 0, 0);
     }
@@ -7796,6 +7808,7 @@ DWORD WINAPI connection_worker(void*) {
       {
         const std::lock_guard lock(app_mutex);
         status = {};
+        connection_refused = false;
         current.enabled = 0;
         connection_requested.store(false, std::memory_order_release);
         connection = connection_disconnected.load(std::memory_order_acquire)
@@ -7829,6 +7842,7 @@ DWORD WINAPI connection_worker(void*) {
       if (!auto_on && !manual_armed) {
         {
           const std::lock_guard lock(app_mutex);
+          connection_refused = false;
           connection = ui_text(L"MSFS detected. Auto-connect is off — choose Connect when ready.");
         }
         PostMessageW(window, StatusMessage, 0, 0);
@@ -7862,6 +7876,7 @@ DWORD WINAPI connection_worker(void*) {
         {
           const std::lock_guard lock(app_mutex);
           if (!connection_disconnected.load(std::memory_order_acquire)) {
+            connection_refused = !retrying;
             connection = ui_text(L"Could not open the camera control channel.");
             connection.add(retrying ? ui_text(L"Retrying.") : ui_text(L"Choose Disconnect, then Connect to try again."));
           }
@@ -7894,9 +7909,11 @@ DWORD WINAPI connection_worker(void*) {
         {
           const std::lock_guard lock(app_mutex);
           if (!connection_disconnected.load(std::memory_order_acquire)) {
+            const bool restart_required = !loaded.ok && loaded.error == ERROR_NOT_SUPPORTED && !loaded.message_args.empty();
+            connection_refused = !loaded.ok && !retrying;
             connection = {};
-            connection.add(loaded.message);
-            if (!loaded.ok)
+            connection.add(loaded.message, loaded.message_args);
+            if (!loaded.ok && !restart_required)
               connection.add(ui_text(L"(Windows {0})"), {std::to_wstring(loaded.error)});
             if (retrying && loaded.retry_before_load && startup_retry.retries() == 0)
               connection.add(ui_text(L"Automatic recovery scheduled."));
@@ -7904,7 +7921,7 @@ DWORD WINAPI connection_worker(void*) {
               connection.add(ui_text(L"Retrying startup preflight."));
             else if (loaded.retry_before_load && !loaded.ok)
               connection.add(ui_text(L"Automatic retries paused; choose Disconnect, then Connect to retry."));
-            else if (!loaded.ok)
+            else if (!loaded.ok && !restart_required)
               connection.add(ui_text(L"Choose Disconnect, then Connect to try again."));
           }
         }
@@ -7920,7 +7937,7 @@ DWORD WINAPI connection_worker(void*) {
         sample = status;
       }
       const auto now = GetTickCount64();
-      if (sample.heartbeat && now > sample.heartbeat + 15000) {
+      if (sample.heartbeat && !win::bridge_startup_refused(sample) && now > sample.heartbeat + 15000) {
         {
           const std::lock_guard lock(app_mutex);
           if (!connection_disconnected.load(std::memory_order_acquire)) {
@@ -8134,16 +8151,18 @@ void paint_flyout(HDC dc, const RECT& client) {
     DrawTextW(dc, value, -1, &r, flags | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
   };
   win::Status sample;
+  bool refused_launch = false;
   {
     const std::lock_guard lock(app_mutex);
     sample = status;
+    refused_launch = connection_refused;
   }
   // The aircraft, and the connection in a few words.
   DrawIconEx(dc, scale(16), scale(16), icon, scale(32), scale(32), 0, nullptr, DI_NORMAL);
   const auto s = draft();
   const auto* profile = profiles::find(s.profile);
   words(profile ? profile->name : L"Taxi Cam", 56, 12, FlyoutWidth - 72, 22, heading, Text);
-  const auto [state, state_color] = connection_state(sample);
+  const auto [state, state_color] = connection_state(sample, refused_launch);
   disc(dc, scale(60), scale(45), scale(4), state_color);
   words(state, 70, 35, FlyoutWidth - 86, 20, small, state_color == Warning ? Warning : Muted);
   rule(FlyoutHeader);

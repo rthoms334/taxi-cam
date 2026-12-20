@@ -169,6 +169,10 @@ struct GraphicsStatus {
   // forward, and whether the reported device was a proxy. Set at bootstrap.
   const char* close_endpoint_module = "";
   const char* close_endpoint_location = "unknown";
+  bool reset_forward_verified{};
+  const char* reset_endpoint_module = "";
+  const char* reset_endpoint_location = "unknown";
+  const char* reset_endpoint_kind = "unknown";
   bool device_proxied{};
   std::array<std::uint64_t, static_cast<unsigned>(DisplaySubmissionOutcome::count)> queue_outcomes{};
   std::array<std::uint64_t, static_cast<unsigned>(PfdSubmissionProof::Refusal::count)> queue_proof_refusals{};

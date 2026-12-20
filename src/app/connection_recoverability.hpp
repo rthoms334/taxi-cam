@@ -95,6 +95,11 @@ inline bool heartbeat_confirms_bridge(std::uint64_t sample_heartbeat, std::uint6
   return sample_heartbeat && sample_heartbeat > ignore_through;
 }
 
+// Bridge explicitly published a refusal before graphics became ready.
+inline bool bridge_startup_refused(const Status& sample) noexcept {
+  return sample.heartbeat != 0 && !sample.graphics_ready && sample.message[0] != '\0';
+}
+
 inline bool fresh_load_allowed(bool load_started_this_session) noexcept {
   return !load_started_this_session;
 }

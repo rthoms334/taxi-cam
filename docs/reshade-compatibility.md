@@ -21,6 +21,12 @@ This follows [ReShade 6.8's `Close` implementation](https://github.com/crosire/r
 
 The bridge pins its device and hook modules for the process lifetime. Arbitrary injector order, injecting/reloading ReShade after graphics initialization and live hook replacement have not been validated. Restart MSFS after changing the graphics-injector setup; restarting only the companion does not unload or reinstall the bridge already inside MSFS.
 
+## Conflicting Reset hooks
+
+Issue [#235](https://github.com/rthoms334/taxi-cam/issues/235) captured repeated `0xc00000fd` stack overflows between Taxi Cam's `ID3D12GraphicsCommandList::Reset` hook and `renodx-dlss.addon64`. The add-on re-hooks `Reset` after a new rendering pipeline starts and overwrites its saved original pointer with Taxi Cam's hook, turning every subsequent `Reset` into infinite mutual recursion.
+
+Before installing any D3D12 hook (and both before and after loading the bridge DLL in the launcher), Taxi Cam now checks for the known conflicting DLSS 5 add-ons (`renodx-dlss.addon64` and `renodx-dlss5.addon64`; generic RenoDX HDR add-ons are not matched) and inspects `ID3D12GraphicsCommandList::Reset` for a foreign vtable override or inline entry jump (up to four hops, including 64-bit relay stubs). When a conflict is detected, Taxi Cam refuses graphics startup without patching any vtable slot, logs `Command-list Reset endpoint: module=… location=… native=… hook=… device_proxied=…` to `bridge.log`, and reports the conflicting module name on Home, the header and the tray flyout without entering the stale-heartbeat retry loop. Local tests cover the endpoint jump decoder, module matching and clean native D3D12 validation on this machine; live MSFS behaviour with `renodx-dlss.addon64` loaded remains unverified locally.
+
 ## Frame generation and ReShade add-ons
 
 Issue [#27](https://github.com/rthoms334/taxi-cam/issues/27) is a presentation deadlock with ReShade **MFG Unlock** (DLSS-G multi-frame override) and similar frame-generation helpers. Those add-ons submit extra command lists on the same native queue from a helper thread while Present is still inside the application's `ExecuteCommandLists`. Taxi Cam must not hold that queue's submit lock across another thread's submit: a waiter there blocks DXGI and freezes the simulator.
