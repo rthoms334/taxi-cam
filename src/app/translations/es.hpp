@@ -466,6 +466,7 @@ inline constexpr Translation SpanishTranslations[]{
     {L"The native bridge refused startup.", L"El puente nativo rechazó el inicio."},
     {L"The profile's own displays are back.", L"Vuelven a usarse las pantallas propias del perfil."},
     {L"The saved image could not be opened.", L"No se pudo abrir la imagen guardada."},
+    {L"The selected profile does not match the loaded aircraft.", L"El perfil seleccionado no coincide con la aeronave cargada."},
     {L"The snapshot could not be copied or saved. See bridge.log.", L"No se pudo copiar ni guardar la instantánea. Consulta bridge.log."},
     {L"The texture was destroyed or the flight reset before the copy finished.",
      L"La textura se destruyó o el vuelo se reinició antes de terminar la copia."},

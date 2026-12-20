@@ -4195,8 +4195,12 @@ void toggle_camera_from_hotkey(unsigned action) {
   }
   const auto result = win::request_camera_hotkey(s, action, sample, now);
   if (result == win::CameraHotkeyResult::unavailable) {
-    notice = s.enabled ? tr(L"Waiting for current aircraft TAXI-button state. Try the shortcut again when connected.")
-                       : tr(L"Choose Connect before using aircraft camera shortcuts.");
+    const bool wrong_profile = sample.heartbeat && now >= sample.heartbeat && now - sample.heartbeat <= 3000 &&
+                               sample.aircraft_session_epoch == s.aircraft_session_epoch && sample.active_profile == s.profile &&
+                               sample.detected_profile && sample.detected_profile != s.profile;
+    notice = !s.enabled      ? tr(L"Choose Connect before using aircraft camera shortcuts.")
+             : wrong_profile ? tr(L"The selected profile does not match the loaded aircraft.")
+                             : tr(L"Waiting for current aircraft TAXI-button state. Try the shortcut again when connected.");
     InvalidateRect(window, nullptr, FALSE);
     return;
   }

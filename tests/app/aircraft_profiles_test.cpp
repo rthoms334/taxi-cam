@@ -282,6 +282,12 @@ int main() {
   assert(!profiles::detect_aircraft("A359", "D:/Community/other-a350/aircraft.cfg"));
   assert(!profiles::detect_aircraft("A359", "D:/Community/not-inibuilds-aircraft-a350/aircraft.cfg"));
   assert(!profiles::detect_aircraft("A359", "D:/Community/inibuilds-aircraft-a350-copy/aircraft.cfg"));
+  // Third-party cabin/livery presets keep the base SimObjects/Airplanes/a350 folder without presets/inibuilds.
+  assert(profiles::detect_aircraft("A359", "SimObjects/Airplanes/a350/presets/Thanzo_Cabin_Lufthansa/A350-900") == 2);
+  assert(profiles::detect_aircraft("A359 ULR", "SimObjects\\Airplanes\\a350\\presets\\OtherLivery\\A350-900\\config\\aircraft.cfg") == 2);
+  assert(profiles::detect_aircraft("A35K", "SimObjects/Airplanes/a350/presets/OtherLivery/A350-1000") == 3);
+  assert(!profiles::detect_aircraft("AIRBUS", "SimObjects/Airplanes/a350/presets/Thanzo_Cabin_Lufthansa/A350-900"));
+  assert(!profiles::detect_aircraft("A359", "SimObjects/Airplanes/a350-copy/presets/OtherLivery/A350-900"));
   constexpr auto ini_a380_path = "SimObjects/Airplanes/inibuilds-a380/presets/inibuilds/a380-800_rr_basic/config/aircraft.CFG";
   assert(profiles::detect_aircraft("Airbus", ini_a380_path) == profiles::IniA380.id);
   assert(profiles::detect_aircraft("AIRBUS", "SimObjects\\Airplanes\\INIBUILDS-A380\\presets\\iniBuilds\\other\\aircraft.cfg") ==

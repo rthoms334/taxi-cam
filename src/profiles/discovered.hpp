@@ -102,7 +102,7 @@ inline void build_discovered(DiscoveredProfile& out) noexcept {
   p.mips = l.shapes[0].mips;
   p.taxi_control = TaxiControl::manual_only;
   p.aircraft_types = {"", "", ""};
-  p.package_markers = {"", "", ""};
+  p.package_markers = {"", "", "", ""};
   for (unsigned side = 0; side < MaxDisplaySides; ++side) {
     const auto& shape = l.shapes[side];
     p.display_regions[side] = {0, 0, shape.width, shape.height};

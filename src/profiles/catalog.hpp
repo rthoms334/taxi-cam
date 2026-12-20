@@ -105,7 +105,7 @@ struct AircraftProfile {
   bool higher_id_left = true;
   Composition composition{};
   std::array<unsigned, 6> formats{28};
-  std::array<std::string_view, 3> package_markers{"flybywire-aircraft-a380-842", "flybywire_a380_842"};
+  std::array<std::string_view, 4> package_markers{"flybywire-aircraft-a380-842", "flybywire_a380_842"};
   // Target pixels: the outer display region is black around this camera inset.
   DisplayInsets camera_padding{16, 12, 16, 0};
   DisplayLayout display_layout = DisplayLayout::pair;
@@ -312,7 +312,7 @@ inline constexpr AircraftProfile A359 = [] {
                     true,
                     A350Etacs,
                     {28, 29, 87, 91, 27, 90},
-                    {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds"}};
+                    {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds", "simobjects/airplanes/a350"}};
   p.pfd_refresh_hz = A350PfdRefreshHz;
   // A350 V2 (2.0.0) panel.cfg package values (not yet verified live):
   // VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
@@ -341,7 +341,7 @@ inline constexpr AircraftProfile A35K = [] {
                     true,
                     A350EtacsA35K,
                     {28, 29, 87, 91, 27, 90},
-                    {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds"}};
+                    {"inibuilds-aircraft-a350", "presets/inibuilds", "attachments/inibuilds", "simobjects/airplanes/a350"}};
   p.pfd_refresh_hz = A350PfdRefreshHz;
   // A350 V2 (2.0.0) panel.cfg package values (not yet verified live):
   // VCockpit01 $DU_INNER_L, VCockpit02 $DU_INNER_R, VCockpit03 $DU_CENTER_UPPER.
