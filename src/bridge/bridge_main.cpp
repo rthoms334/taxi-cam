@@ -25,6 +25,7 @@
 #include "../shared/rotating_log.hpp"
 #include "../shared/scene_demand.hpp"
 #include "../shared/sim_messages.hpp"
+#include "../shared/status_log_policy.hpp"
 #include "../shared/waiting_page.hpp"
 #include "camera_status.hpp"
 #include "crash_evidence.hpp"
@@ -676,6 +677,7 @@ DWORD WINAPI watchdog_run(void*) noexcept {
       announce(SimEvent::stalls_held, limiter, now);
     }
     const auto graphics = win::graphics_status();
+    status.hook_failures = graphics.hook_failures;
     const auto output = scene_runtime::snapshot(graphics.device);
     char detail[640];
     std::snprintf(detail, sizeof(detail),
@@ -2669,11 +2671,13 @@ DWORD run_impl() {
         (failed && requested) || (stopped_camera != nullptr && !native_camera::retryable_scene_stop(scene.stop_reason));
     sim_inputs.capture_paused = active && requested && progress.stalled();
     announce_all(sim_inputs, now);
-    const bool changed = !logged || connected != last_connected || requested != last_requested || degraded != last_degraded ||
-                         status.taxi_mask != last_logged.taxi_mask || status.left_id != last_logged.left_id ||
-                         status.right_id != last_logged.right_id || status.lower_id != last_logged.lower_id ||
-                         scene.stop_sequence != last_stop_sequence || output.output != last_output ||
-                         scene.view_wait_count != last_view_wait_count || status.effective_rate != last_logged.effective_rate;
+    const win::StatusLogState current_log_state{
+        connected,       requested,           degraded,      status.taxi_mask,     status.left_id, status.right_id,
+        status.lower_id, scene.stop_sequence, output.output, scene.view_wait_count};
+    const win::StatusLogState previous_log_state{last_connected,      last_requested,       last_degraded,        last_logged.taxi_mask,
+                                                 last_logged.left_id, last_logged.right_id, last_logged.lower_id, last_stop_sequence,
+                                                 last_output,         last_view_wait_count};
+    const bool changed = win::status_log_changed(logged, current_log_state, previous_log_state);
     loop_max_ms = std::max(loop_max_ms, GetTickCount64() - now);
     if (changed || now >= next_log) {
       const LogBlock log_block;
@@ -3095,11 +3099,11 @@ DWORD run_impl() {
       last_output = output.output;
       last_view_wait_count = scene.view_wait_count;
       logged = true;
-      // With no camera turned on there is little to time, and a 5 s pace
-      // filled both 8 MiB log files in 1.7 hours of flight (2026-11-08).
-      // requested stays set for cameras kept warm, so it can't tell.
-      // State changes still log at once.
-      next_log = now + (mask || door || test_scene || output.output ? 5000 : 30000);
+      // With no camera or prewarm rendering there is little to time, and a 5 s
+      // pace filled both 8 MiB log files in 1.7 hours of flight (2026-11-08).
+      // Neither requested nor output.output can tell: both stay set for cameras
+      // kept warm. State changes still log at once.
+      next_log = now + win::status_log_interval_ms(mask, door, test_scene, demand.suspend);
     }
     display_marks.service(status);
     Sleep(25);

@@ -578,12 +578,16 @@ void seen_set_capacity_case() {
   expect("seen set finds every remembered resource", found, 32768);
   expect("seen set does not report an unseen resource", seen->contains(pointer(0x20000000, 0x40, 24576)), false);
   for (unsigned i = 0; i < 4096; ++i) {
-    auto x = static_cast<std::uintptr_t>(0x20000000 + 0x40 * i);
+    auto x = static_cast<std::uint64_t>(0x20000000 + 0x40 * i);
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
-    filter_range += Seen::hash(pointer(0x20000000, 0x40, i)) == (static_cast<unsigned>(x) & 1023);
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    const auto [b1, b2] = win::Registry::display_filter_bits(pointer(0x20000000, 0x40, i));
+    filter_range += b1 == (static_cast<unsigned>(x) & 16383) && b2 == (static_cast<unsigned>(x >> 14) & 16383);
   }
-  expect("display filter bits keep their 1024-value hash", filter_range, 4096);
+  expect("display filter bits use two 14-bit SplitMix64 hashes", filter_range, 4096);
 
   // A full probe run is reported, and that pointer is classified again later.
   const auto colliding = std::make_unique<Seen>();

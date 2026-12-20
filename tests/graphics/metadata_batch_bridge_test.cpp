@@ -160,7 +160,7 @@ void submission_profile_filter_checks() {
   const auto old_epoch = r.observation_epoch.load();
   r.observation_epoch = 2;  // Metadata remains observed without PFD runtime/COM traffic.
   r.ready = true;
-  std::array<std::uint64_t, 16> old_filter{};
+  std::array<std::uint64_t, win::Registry::DisplayFilterWords> old_filter{};
   for (std::size_t i = 0; i < old_filter.size(); ++i)
     old_filter[i] = r.display_filter[i].exchange(UINT64_MAX);  // Force every negative-filter lookup to collide.
   auto list = std::make_shared<win::List>();
@@ -230,6 +230,25 @@ void submission_profile_filter_checks() {
   win::observe_legacy(nullptr, list->native, list->id, alias, win::boundary::ScopeEnabled);
   list->submission_proof.close(6, true);
   require(!list->submission_proof.complete(6), "Exact profile filtering erased wildcard alias uncertainty");
+  // Exercise 16,384-bit 2-hash display_filter and its helpers directly.
+  {
+    win::Registry filter_registry;
+    static_assert(win::Registry::DisplayFilterWords == 256 && win::Registry::DisplayFilterBits == 16384);
+    std::vector<ID3D12Resource*> displays;
+    for (unsigned i = 0; i < 64; ++i) {
+      auto* p = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x10000000 + i * 0x1000));
+      displays.push_back(p);
+      filter_registry.remember_display(p);
+    }
+    for (auto* p : displays)
+      require(filter_registry.may_be_display(p), "2-hash display_filter dropped a remembered display pointer");
+    unsigned false_positives = 0;
+    for (unsigned i = 0; i < 4096; ++i) {
+      auto* p = reinterpret_cast<ID3D12Resource*>(static_cast<std::uintptr_t>(0x20000000 + i * 0x1000));
+      false_positives += filter_registry.may_be_display(p) ? 1u : 0u;
+    }
+    require(false_positives < 16, "2-hash 16,384-bit display_filter had unexpectedly high false-positive rate");
+  }
   r.lists.erase(list->native);
   for (const auto& resource : resources)
     r.resources.erase(resource->native);
@@ -1610,6 +1629,255 @@ void reset_endpoint_probe_checks() {
       "PASS Reset endpoint probe: native, internal thunk, EB/E9, MinHook FF 25, mov/jmp, vtable override, cycle and unreadable guards.");
 }
 
+unsigned idle_bypass_depth_seen{};
+void STDMETHODCALLTYPE forward_pipeline_check_depth(ID3D12GraphicsCommandList*, ID3D12PipelineState*) {
+  ++pipeline_forwards;
+  idle_bypass_depth_seen = taxi_camera::standalone::owned_depth;
+}
+unsigned rtv_create_forwards{};
+void STDMETHODCALLTYPE forward_rtv_create(ID3D12Device*,
+                                          ID3D12Resource*,
+                                          const D3D12_RENDER_TARGET_VIEW_DESC*,
+                                          D3D12_CPU_DESCRIPTOR_HANDLE) {
+  ++rtv_create_forwards;
+}
+std::uint64_t hook_timing_calls(unsigned site) {
+  std::uint64_t total = 0;
+  for (const auto& slot : taxi_camera::hook_timing::slots)
+    total += slot.calls[site].load(std::memory_order_relaxed);
+  return total;
+}
+struct StubFence {
+  void** vtbl;
+  ULONG refs = 1;
+  static HRESULT STDMETHODCALLTYPE qi(void* self, REFIID iid, void** out) {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12Fence)) {
+      *out = self;
+      add_ref(self);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  static ULONG STDMETHODCALLTYPE add_ref(void* self) { return ++static_cast<StubFence*>(self)->refs; }
+  static ULONG STDMETHODCALLTYPE release(void* self) { return --static_cast<StubFence*>(self)->refs; }
+};
+struct StubDevice {
+  void** vtbl;
+  StubFence fence;
+  ULONG refs = 1;
+  static HRESULT STDMETHODCALLTYPE qi(void* self, REFIID iid, void** out) {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12Device)) {
+      *out = self;
+      add_ref(self);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  static ULONG STDMETHODCALLTYPE add_ref(void* self) { return ++static_cast<StubDevice*>(self)->refs; }
+  static ULONG STDMETHODCALLTYPE release(void* self) { return --static_cast<StubDevice*>(self)->refs; }
+  static HRESULT STDMETHODCALLTYPE create_fence(void* self, UINT64, D3D12_FENCE_FLAGS, REFIID iid, void** out) {
+    return StubFence::qi(&static_cast<StubDevice*>(self)->fence, iid, out);
+  }
+};
+struct StubCommandList {
+  void** vtbl;
+  StubDevice* dev = nullptr;
+  std::atomic<bool>* block_flag = nullptr;
+  std::atomic<bool>* entered_flag = nullptr;
+  std::atomic<unsigned> get_type_calls{0};
+  ULONG refs = 1;
+  static HRESULT STDMETHODCALLTYPE qi(void* self, REFIID iid, void** out) {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12GraphicsCommandList)) {
+      *out = self;
+      add_ref(self);
+      return S_OK;
+    }
+    // Deliberately refuse ID3D12GraphicsCommandList7 so boundary::register_list fails.
+    return E_NOINTERFACE;
+  }
+  static ULONG STDMETHODCALLTYPE add_ref(void* self) { return ++static_cast<StubCommandList*>(self)->refs; }
+  static ULONG STDMETHODCALLTYPE release(void* self) { return --static_cast<StubCommandList*>(self)->refs; }
+  static HRESULT STDMETHODCALLTYPE get_device(void* self, REFIID iid, void** out) {
+    return StubDevice::qi(static_cast<StubCommandList*>(self)->dev, iid, out);
+  }
+  static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE get_type(void* self) {
+    auto* list = static_cast<StubCommandList*>(self);
+    list->get_type_calls.fetch_add(1, std::memory_order_relaxed);
+    if (list->entered_flag)
+      list->entered_flag->store(true, std::memory_order_release);
+    if (list->block_flag)
+      while (!list->block_flag->load(std::memory_order_acquire))
+        SwitchToThread();
+    return D3D12_COMMAND_LIST_TYPE_DIRECT;
+  }
+};
+void perf_hot_path_regression_checks() {
+  namespace win = taxi_camera::standalone;
+  namespace ht = taxi_camera::hook_timing;
+  auto& r = win::registry();
+  const auto old_ready = r.ready.load();
+  const auto old_epoch = r.observation_epoch.load();
+  const auto old_diag = r.diagnostics_enabled.load();
+  const auto old_backfill = r.live_backfill.exchange(false);
+  const auto old_device = r.device;
+  const auto old_key = r.key;
+  const auto old_refused_by = r.list_refused_by.load();
+  const auto old_refusal_reason = r.list_refusal_reason.load();
+  const auto old_failures = r.failures.load();
+  const auto old_error = r.error.load();
+  const auto old_win_ms = r.failure_window_ms.load();
+  const auto old_win_cnt = r.failure_window_count.load();
+  const auto old_peak = r.failure_rate_peak.load();
+  const auto old_halted = r.admission_halted.load();
+  const auto old_stride = r.rtv_stride;
+  const auto old_draws = r.draws.load();
+  const auto old_unresolved = r.pass_unresolved_targets.load();
+  const auto old_no_targets = r.pass_no_targets.load();
+
+  // 1. after_draw with untracked targets (count > 0, has_tracked_target == false)
+  r.ready = true;
+  r.rtv_stride = 32;
+  r.observation_epoch = 2;  // Idle
+  auto item = std::make_shared<win::List>();
+  item->native = reinterpret_cast<ID3D12GraphicsCommandList*>(0x9d1000);
+  item->id = 9101;
+  item->ready = true;
+  r.lists[item->native] = item;
+  win::known_lists = {};
+  const D3D12_CPU_DESCRIPTOR_HANDLE untracked[2]{{0x88100}, {0x88120}};
+  TargetsHook::invoke(forward_targets, item->native, 2, untracked, FALSE, nullptr);
+  require(item->count == 2 && !item->has_tracked_target, "Untracked OM bind must preserve count while leaving has_tracked_target false");
+  item->submission_proof.reset(1, true);
+  win::unpublished_draws = 0;
+  const auto draws_before = r.draws.load();
+  win::after_draw(nullptr, item->native, item->id, true);
+  require(item->submission_proof.first_gpu_work() == 12 && r.draws == draws_before && win::unpublished_draws == 0,
+          "Idle after_draw with untracked targets must record gpu_work without touching draws");
+  // Observed mode: must flush unpublished_draws at 256 and clear pfd_dirty/pfd_transition.
+  r.observation_epoch = 3;
+  item->observation_epoch = 3;
+  item->pfd_dirty = true;
+  item->pfd_transition = true;
+  const auto source_draws_before = win::runtime::manager().statistics().source_draws;
+  for (unsigned i = 0; i < 256; ++i)
+    win::after_draw(nullptr, item->native, item->id, true);
+  require(r.draws == draws_before + 256 && win::unpublished_draws == 0 && !item->pfd_dirty && !item->pfd_transition &&
+              win::runtime::manager().statistics().source_draws == source_draws_before,
+          "Observed after_draw with untracked targets must flush unpublished_draws and clear pfd flags without source draws");
+  // pass_unresolved_targets must still count count > 0.
+  const auto unresolved_before = r.pass_unresolved_targets.load();
+  const auto no_targets_before = r.pass_no_targets.load();
+  win::invalidate(nullptr, item->native, item->id, win::boundary::InvalidationPassBegin);
+  require(r.pass_unresolved_targets == unresolved_before + 1 && r.pass_no_targets == no_targets_before,
+          "Untracked bindings must keep list->count for pass_unresolved_targets");
+
+  // 2. StateHook::invoke idle bypass hoisted above hook_timing::state, preserving OwnedWork & idle_state_bypasses.
+  r.observation_epoch = 2;  // Idle
+  win::set_graphics_diagnostics_enabled(true);
+  const auto state_calls_before = hook_timing_calls(ht::state);
+  const auto bypasses_before = r.idle_state_bypasses.load();
+  const auto pipe_forwards_before = pipeline_forwards;
+  idle_bypass_depth_seen = 0;
+  PipelineHook::invoke(forward_pipeline_check_depth, item->native, nullptr);
+  require(pipeline_forwards == pipe_forwards_before + 1 && idle_bypass_depth_seen == 1 && !win::owned_depth &&
+              r.idle_state_bypasses == bypasses_before + 1 && hook_timing_calls(ht::state) == state_calls_before,
+          "Idle StateHook bypass must guard re-entry, count idle_state_bypasses, and skip hook_timing::state");
+
+  // 3. Re-entrant device hook skips hook_timing::device and does not poison outer Forward entries.
+  const auto device_calls_before = hook_timing_calls(ht::device);
+  const auto rtv_forwards_before = rtv_create_forwards;
+  win::rtv_creation.original = reinterpret_cast<void*>(&forward_rtv_create);
+  {
+    ht::Scope outer(ht::state);
+    const auto entries_before = ht::current.entries;
+    const win::OwnedWork guard;
+    win::rtv_create(r.device, nullptr, nullptr, {0});
+    require(rtv_create_forwards == rtv_forwards_before + 1 && ht::current.entries == entries_before,
+            "Re-entrant device hook poisoned outer hook_timing entries");
+  }
+  require(hook_timing_calls(ht::device) == device_calls_before, "Re-entrant device hook entered hook_timing::device");
+  win::rtv_creation.original = nullptr;
+
+  // 4. ensure_list boundary refusal must NOT call SceneCaptureManager or be hidden by stale last_call_contended.
+  static void* fence_vtbl[4]{reinterpret_cast<void*>(&StubFence::qi), reinterpret_cast<void*>(&StubFence::add_ref),
+                             reinterpret_cast<void*>(&StubFence::release), nullptr};
+  static void* dev_vtbl[40]{};
+  dev_vtbl[0] = reinterpret_cast<void*>(&StubDevice::qi);
+  dev_vtbl[1] = reinterpret_cast<void*>(&StubDevice::add_ref);
+  dev_vtbl[2] = reinterpret_cast<void*>(&StubDevice::release);
+  dev_vtbl[36] = reinterpret_cast<void*>(&StubDevice::create_fence);
+  static void* list_vtbl[16]{};
+  list_vtbl[0] = reinterpret_cast<void*>(&StubCommandList::qi);
+  list_vtbl[1] = reinterpret_cast<void*>(&StubCommandList::add_ref);
+  list_vtbl[2] = reinterpret_cast<void*>(&StubCommandList::release);
+  list_vtbl[7] = reinterpret_cast<void*>(&StubCommandList::get_device);
+  list_vtbl[8] = reinterpret_cast<void*>(&StubCommandList::get_type);
+  static StubDevice fake_device{dev_vtbl, {fence_vtbl}};
+  constexpr std::uint64_t TestKey = 0xfeedface1234ull;
+  auto* fake_dev_ptr = reinterpret_cast<ID3D12Device*>(&fake_device);
+  require(win::runtime::manager().register_device(TestKey, fake_dev_ptr), "Fixture device registration failed");
+  std::atomic<bool> entered{false}, release{false};
+  StubCommandList slow_list{list_vtbl, &fake_device, &release, &entered};
+  StubCommandList bad_list{list_vtbl, &fake_device, nullptr, nullptr};
+  auto* slow_ptr = reinterpret_cast<ID3D12GraphicsCommandList*>(&slow_list);
+  auto* bad_ptr = reinterpret_cast<ID3D12GraphicsCommandList*>(&bad_list);
+  r.device = fake_dev_ptr;
+  r.key = TestKey;
+  r.admission_halted = false;
+  r.failure_window_ms = 0;
+  r.failure_window_count = 0;
+  const auto lifecycle_contention_before = r.contention[static_cast<unsigned>(win::ContentionSite::registry_lifecycle)].load();
+  const auto failures_before = r.failures.load();
+  std::thread blocker([&] { win::runtime::manager().register_command_list(slow_ptr, TestKey, 1); });
+  while (!entered.load(std::memory_order_acquire))
+    SwitchToThread();
+  require(!win::runtime::manager().register_command_list(nullptr, 0, 0) && taxi_camera::SceneCaptureManager::last_call_contended(),
+          "Fixture failed to trigger manager contention");
+  const auto admitted = win::ensure_list(bad_ptr, true);
+  release.store(true, std::memory_order_release);
+  blocker.join();
+  require(!admitted, "Boundary-refused command list must not be admitted");
+  require(bad_list.get_type_calls.load() == 1, "Boundary-refused command list must not reach SceneCaptureManager::register_command_list");
+  require(std::string(r.list_refused_by.load()) == "boundary" && r.failures == failures_before + 1 &&
+              r.contention[static_cast<unsigned>(win::ContentionSite::registry_lifecycle)] == lifecycle_contention_before,
+          "Stale last_call_contended must not hide boundary refusal in ensure_list");
+  win::runtime::manager().destroy_device(TestKey);
+
+  // Restore fixture state.
+  r.lists.erase(item->native);
+  r.lists.erase(bad_ptr);
+  r.list_index.erase_retired();
+  r.device = old_device;
+  r.key = old_key;
+  r.list_refused_by.store(old_refused_by);
+  r.list_refusal_reason.store(old_refusal_reason);
+  r.failures.store(old_failures);
+  r.error.store(old_error);
+  r.failure_window_ms.store(old_win_ms);
+  r.failure_window_count.store(old_win_cnt);
+  r.failure_rate_peak.store(old_peak);
+  r.admission_halted.store(old_halted);
+  r.rtv_stride = old_stride;
+  r.draws.store(old_draws);
+  r.pass_unresolved_targets.store(old_unresolved);
+  r.pass_no_targets.store(old_no_targets);
+  r.diagnostics_enabled.store(old_diag);
+  r.observation_epoch.store(old_epoch);
+  r.live_backfill.store(old_backfill);
+  r.ready.store(old_ready);
+  win::known_lists = {};
+  std::puts("PASS perf hot-path fixes: has_tracked_target after_draw, hoisted StateHook/device Scope, ensure_list boundary refusal.");
+}
+
 int main() {
   namespace win = taxi_camera::standalone;
   namespace boundary = taxi_camera::engine_hook::render_boundary;
@@ -1629,6 +1897,7 @@ int main() {
     submission_registry_wait_checks();
     shadow_retake_fallback_checks();
     inventory_checks();
+    perf_hot_path_regression_checks();
     auto& r = win::registry();
     auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(0x1000);
     auto* first_native = reinterpret_cast<ID3D12Resource*>(0x2000);

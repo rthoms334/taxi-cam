@@ -1,4 +1,5 @@
 #include "../../src/hooks/queue_submit_observer.hpp"
+#include "../../src/shared/hook_timing.hpp"
 
 #include <dxgi1_4.h>
 
@@ -57,7 +58,7 @@ void invoke(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lis
 }
 
 struct Context {
-  std::atomic<unsigned> before{0}, after{0}, refused{0}, contended{0}, unordered{0}, bad{0}, phase{0};
+  std::atomic<unsigned> before{0}, after{0}, refused{0}, contended{0}, unordered{0}, bad{0}, phase{0}, timing_errors{0};
   std::atomic<unsigned> calls_at_contention{0};
   std::atomic<std::uint64_t> sequence{0};
   std::atomic<bool> recurse_before{false}, recurse_after{false};
@@ -148,8 +149,13 @@ std::uint64_t before(void* opaque, ID3D12CommandQueue* queue, UINT count, ID3D12
   if (context.phase.exchange(1) != 0 || expected.queue != queue || expected.count != count || expected.lists != lists)
     ++context.bad;
   expected_receipt = ++context.sequence;
-  if (context.recurse_before.exchange(false))
+  if (context.recurse_before.exchange(false)) {
+    const auto entries_before = taxi_camera::hook_timing::current.entries;
+    const auto depth_before = taxi_camera::hook_timing::current.depth;
     invoke(queue, count, lists);
+    if (taxi_camera::hook_timing::current.entries != entries_before || taxi_camera::hook_timing::current.depth != depth_before)
+      ++context.timing_errors;
+  }
   if (qs::disable_queue(queue).status != qs::Status::reentrant_operation)
     ++context.bad;
   return context.receipt_enabled ? expected_receipt : 0;
@@ -162,7 +168,11 @@ void after(void* opaque, ID3D12CommandQueue* queue, std::uint64_t receipt) noexc
     ++context.bad;
   if (context.recurse_after.exchange(false)) {
     ID3D12CommandList* nested[] = {reinterpret_cast<ID3D12CommandList*>(0x12340)};
+    const auto entries_before = taxi_camera::hook_timing::current.entries;
+    const auto depth_before = taxi_camera::hook_timing::current.depth;
     invoke(queue, 1, nested);
+    if (taxi_camera::hook_timing::current.entries != entries_before || taxi_camera::hook_timing::current.depth != depth_before)
+      ++context.timing_errors;
   }
 }
 
@@ -246,14 +256,25 @@ void mock() {
   invoke(queue, 1, nullptr);
   require(queue->calls == 4 && context->before == 1 && context->refused == 3 && context->after == 1,
           "A refused batch was dropped, inspected beyond its bound or falsely completed");
+  auto& execute_calls = taxi_camera::hook_timing::own_slot().calls[taxi_camera::hook_timing::execute];
+  const auto timing_calls_after = execute_calls.load(std::memory_order_relaxed);
+  const auto timing_entries_after = taxi_camera::hook_timing::current.entries;
   context->recurse_after = true;
   invoke(queue, 2, lists);
   require(queue->calls == 6 && context->before == 2 && context->after == 2 && context->refused == 3,
           "Private after-submit recursion was dropped, recursively observed or deadlocked");
+  require(execute_calls.load(std::memory_order_relaxed) == timing_calls_after + 1 &&
+              taxi_camera::hook_timing::current.entries == timing_entries_after + 1 && context->timing_errors == 0,
+          "Nested after-submit call incremented hook_timing execute calls or entries");
+  const auto timing_calls_before = execute_calls.load(std::memory_order_relaxed);
+  const auto timing_entries_before = taxi_camera::hook_timing::current.entries;
   context->recurse_before = true;
   invoke(queue, 2, lists);
   require(queue->calls == 8 && context->before == 3 && context->after == 2 && context->refused == 4,
           "An ambiguous nested pre-submit batch published completion");
+  require(execute_calls.load(std::memory_order_relaxed) == timing_calls_before + 1 &&
+              taxi_camera::hook_timing::current.entries == timing_entries_before + 1 && context->timing_errors == 0,
+          "Nested pre-submit call incremented hook_timing execute calls or entries");
 
   std::atomic<bool> helper_finished{false};
   std::atomic<bool> entered_hold{false};

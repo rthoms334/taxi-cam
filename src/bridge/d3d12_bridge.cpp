@@ -141,6 +141,7 @@ struct List : Metadata {
   bool ready = false;
   bool closing = false;
   bool pfd_dirty = false, pfd_transition = false;
+  bool has_tracked_target = false;
   // Capture-manager slot from the previous Reset; only Reset touches it.
   std::uint32_t manager_slot = SceneCaptureManager::NoListSlot;
   void retire() noexcept override {
@@ -494,13 +495,6 @@ struct Registry {
     static constexpr unsigned Capacity = 1u << Bits;
     static constexpr unsigned Probes = 16;
     std::array<std::atomic<ID3D12Resource*>, Capacity> slots{};
-    // Selects display_filter's 1024 bits; the seen set itself uses slot().
-    static unsigned hash(ID3D12Resource* p) noexcept {
-      auto x = reinterpret_cast<std::uintptr_t>(p);
-      x ^= x >> 30;
-      x *= static_cast<std::uintptr_t>(0xbf58476d1ce4e5b9ULL);
-      return static_cast<unsigned>(x) & 1023;
-    }
     // Fibonacci hashing: the product's top bits depend on every address bit,
     // so neighbouring heap objects spread over the whole table.
     static unsigned slot(ID3D12Resource* p) noexcept {
@@ -625,7 +619,35 @@ struct Registry {
   std::array<std::atomic<ID3D12Resource*>, 64> backfill_displays{};
   // Monotonic negative filter: retirement never clears shared bits. False
   // positives take the exact registry lookup; a tracked display cannot vanish.
-  std::array<std::atomic<std::uint64_t>, 16> display_filter{};
+  static constexpr unsigned DisplayFilterWords = 256;
+  static constexpr unsigned DisplayFilterBits = DisplayFilterWords * 64;
+  std::array<std::atomic<std::uint64_t>, DisplayFilterWords> display_filter{};
+  static std::pair<unsigned, unsigned> display_filter_bits(ID3D12Resource* p) noexcept {
+    auto x = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p));
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    constexpr unsigned mask = DisplayFilterBits - 1;
+    return {static_cast<unsigned>(x) & mask, static_cast<unsigned>(x >> 14) & mask};
+  }
+  void remember_display(ID3D12Resource* p) noexcept {
+    const auto [b1, b2] = display_filter_bits(p);
+    const auto w1 = b1 / 64, w2 = b2 / 64;
+    const auto m1 = 1ull << (b1 % 64), m2 = 1ull << (b2 % 64);
+    if (w1 == w2) {
+      display_filter[w1].fetch_or(m1 | m2, std::memory_order_release);
+    } else {
+      display_filter[w1].fetch_or(m1, std::memory_order_release);
+      display_filter[w2].fetch_or(m2, std::memory_order_release);
+    }
+  }
+  bool may_be_display(ID3D12Resource* p) const noexcept {
+    const auto [b1, b2] = display_filter_bits(p);
+    return (display_filter[b1 / 64].load(std::memory_order_acquire) & (1ull << (b1 % 64))) != 0 &&
+           (display_filter[b2 / 64].load(std::memory_order_acquire) & (1ull << (b2 % 64))) != 0;
+  }
   // The same for RTV handles: a bit is set before any view is stored under its
   // handle in rtvs and never cleared, so a miss proves the handle maps nothing.
   std::array<std::atomic<std::uint64_t>, 256> rtv_filter{};
@@ -1236,6 +1258,7 @@ bool bind_live_rtv(Registry& r, List& l, SIZE_T handle) {
   replace_view(r, handle, view);
   l.targets[0] = view;
   l.targets[0].rtv = handle;
+  l.has_tracked_target = view.resource != nullptr;
   maybe_stop_live_backfill(r);
   return r.routes.matches(found->second->id, r.active_mask | r.calibration_mask);
 }
@@ -1326,8 +1349,7 @@ bool observe_resource(ID3D12Device* device, IUnknown* object, source_state::Mode
           // texture is never stamped, so its RT entries skip the lock.
           if (catalog_display(desc))
             remember_backfill_display(r, native);
-          const auto hash = Registry::SeenResources::hash(native);
-          r.display_filter[hash / 64].fetch_or(1ull << (hash % 64), std::memory_order_release);
+          r.remember_display(native);
         }
         maybe_stop_live_backfill(r);
       } else {
@@ -1502,6 +1524,7 @@ void invalidate_contended_recording(List& list) noexcept {
   list.raw_om_known = false;
   list.targets = {};
   list.count = 0;
+  list.has_tracked_target = false;
   list.depth_known = false;
   boundary::invalidate_recording(list.native, list.id);
 }
@@ -2028,10 +2051,8 @@ void observe_legacy(void*,
   const bool invalid_submission = b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
                                   (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV);
   bool display_transition = false;
-  if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-    const auto hash = Registry::SeenResources::hash(b.Transition.pResource);
-    display_transition = (registry().display_filter[hash / 64].load(std::memory_order_acquire) & (1ull << (hash % 64))) != 0;
-  }
+  if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+    display_transition = registry().may_be_display(b.Transition.pResource);
   if (invalid_submission || display_transition) {
     if (auto* item = metadata_list(list, id)) {
       if (invalid_submission)
@@ -2142,14 +2163,10 @@ void observe_enhanced(void*,
 }
 // Recording hooks: remember a copy from one tracked display texture into
 // another (an aircraft's own render target feeding its panel texture). The
-// display filter keeps every other copy to two atomic loads.
+// display filter keeps non-display copies to one atomic load per miss.
 void note_display_feed(ID3D12Resource* source, ID3D12Resource* destination) noexcept {
   auto& r = registry();
-  const auto filtered = [&](ID3D12Resource* p) {
-    const auto hash = Registry::SeenResources::hash(p);
-    return (r.display_filter[hash / 64].load(std::memory_order_acquire) & (1ull << (hash % 64))) != 0;
-  };
-  if (!source || !destination || source == destination || !filtered(source) || !filtered(destination))
+  if (!source || !destination || source == destination || !r.may_be_display(source) || !r.may_be_display(destination))
     return;
   const auto from = resource(source), to = resource(destination);
   if (!from || !to || !from->alive || !to->alive)
@@ -2332,10 +2349,19 @@ void after_draw(void*, ID3D12GraphicsCommandList* native, std::uint64_t id, bool
     return;
   list->submission_proof.gpu_work(12);
   const bool observed = recording_observed(*list);
-  // Idle keeps only candidate activity/source proof. In particular ordinary
-  // draws without any tracked RTV avoid even the global diagnostic counter.
-  if (!observed && !list->count)
+  // Untracked bindings keep list->count for pass_unresolved_targets, so check
+  // has_tracked_target directly and skip out-of-line draw work in both modes.
+  if (!list->has_tracked_target) {
+    if (observed) {
+      if (++unpublished_draws == 256) {
+        registry().draws.fetch_add(unpublished_draws, std::memory_order_relaxed);
+        unpublished_draws = 0;
+      }
+      list->pfd_dirty = false;
+      list->pfd_transition = false;
+    }
     return;
+  }
   after_tracked_draw(list, native, id, allowed, observed);
 }
 // Display shadow timing. A camera write still uncovered this long after the
@@ -2892,6 +2918,7 @@ void pass_ended(void*, ID3D12GraphicsCommandList* native, std::uint64_t id) noex
     item->pfd_dirty = false;
     item->targets = {};
     item->count = 0;
+    item->has_tracked_target = false;
     item->depth_known = false;
     item->raw_om_known = false;
     item->pending_rt = {};
@@ -2979,17 +3006,18 @@ std::shared_ptr<List> ensure_list(ID3D12GraphicsCommandList* native, bool observ
     r.live_bind.clear(native);
   }
   const auto hooked = boundary::register_list(native, item->id, Boundaries);
-  const bool registered = observed ? runtime::manager().register_command_list(native, r.key, item->id)
-                                   : runtime::manager().register_unobserved_command_list(native, r.key, item->id);
+  const bool boundary_ok = hooked.ready && hooked.protection_restored;
+  const bool registered = boundary_ok && (observed ? runtime::manager().register_command_list(native, r.key, item->id)
+                                                   : runtime::manager().register_unobserved_command_list(native, r.key, item->id));
   // Which step refused the list, for the log: the boundary's own reason, the
   // capture manager, or the lifetime notification. Attach runs only when the
   // others accepted it, as before.
-  const char* refused_by = !hooked.ready || !hooked.protection_restored ? "boundary" : !registered ? "capture_manager" : nullptr;
+  const char* refused_by = !boundary_ok ? "boundary" : !registered ? "capture_manager" : nullptr;
   if (!refused_by && !attach(native, item))
     refused_by = "lifetime";
   if (refused_by) {
     item->retire();
-    if (!registered && SceneCaptureManager::last_call_contended()) {
+    if (boundary_ok && !registered && SceneCaptureManager::last_call_contended()) {
       // Not a hook fault: the manager lock was busy. The list is retried on its
       // next hook call; hook_failures must not count a bounded skip.
       count_contention(ContentionSite::registry_lifecycle);
@@ -3524,11 +3552,12 @@ template <unsigned I, class C, class... Args>
 struct Creation<I, HRESULT (STDMETHODCALLTYPE C::*)(Args...)> {
   using F = HRESULT(STDMETHODCALLTYPE*)(C*, Args...);
   static HRESULT STDMETHODCALLTYPE call(C* self, Args... args) noexcept {
+    if (owned_depth != 0)
+      return creations[I].forward<F>()(self, args...);
     const hook_timing::Scope timing(hook_timing::device);
-    const bool observe = owned_depth == 0;
     const OwnedWork guard;
     const auto hr = hook_timing::forward(creations[I].forward<F>(), self, args...);
-    if (observe && SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr)) {
       const auto tuple = std::forward_as_tuple(args...);
       auto** out = std::get<sizeof...(Args) - 1>(tuple);
       if (out && *out)
@@ -3555,8 +3584,10 @@ const std::array<void*, 10> CreationWrappers{
 NativeSlot root_creation, rtv_creation, dsv_creation, descriptor_copy, descriptor_copy_simple, create_list, create_list1;
 HRESULT STDMETHODCALLTYPE root_create(ID3D12Device* device, UINT node, const void* blob, SIZE_T bytes, REFIID iid, void** out) noexcept {
   using F = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+  if (owned_depth != 0)
+    return root_creation.forward<F>()(device, node, blob, bytes, iid, out);
   const hook_timing::Scope timing(hook_timing::device);
-  const bool observe = !owned_depth && registry().ready && same_device(device);
+  const bool observe = registry().ready && same_device(device);
   const OwnedWork guard;
   const auto hr = hook_timing::forward(root_creation.forward<F>(), device, node, blob, bytes, iid, out);
   if (observe && SUCCEEDED(hr) && out && *out)
@@ -3588,9 +3619,11 @@ void STDMETHODCALLTYPE rtv_create(ID3D12Device* device,
                                   const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept {
   using F = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+  if (owned_depth != 0)
+    return rtv_creation.forward<F>()(device, native, desc, handle);
   const hook_timing::Scope timing(hook_timing::device);
   hook_timing::forward(rtv_creation.forward<F>(), device, native, desc, handle);
-  if (owned_depth || !registry().ready || !same_device(device))
+  if (!registry().ready || !same_device(device))
     return;
   const OwnedWork guard;
   observe_safely([&] {
@@ -3616,9 +3649,11 @@ void STDMETHODCALLTYPE dsv_create(ID3D12Device* device,
                                   const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept {
   using F = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+  if (owned_depth != 0)
+    return dsv_creation.forward<F>()(device, native, desc, handle);
   const hook_timing::Scope timing(hook_timing::device);
   hook_timing::forward(dsv_creation.forward<F>(), device, native, desc, handle);
-  if (owned_depth || !registry().ready || !same_device(device))
+  if (!registry().ready || !same_device(device))
     return;
   observe_safely([&] {
     DXGI_FORMAT format = desc ? desc->Format : native ? native->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
@@ -3701,7 +3736,7 @@ void STDMETHODCALLTYPE descriptors_simple(ID3D12Device* device,
                                           D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                           D3D12_CPU_DESCRIPTOR_HANDLE src,
                                           D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept {
-  if (!tracked_descriptor_type(type))
+  if (!tracked_descriptor_type(type) || owned_depth != 0)
     return descriptor_copy_simple.forward<CopyDescriptorsSimple>()(device, count, dest, src, type);
   track_descriptors_simple(device, count, dest, src, type);
 }
@@ -3766,7 +3801,7 @@ void STDMETHODCALLTYPE descriptors(ID3D12Device* device,
                                    const D3D12_CPU_DESCRIPTOR_HANDLE* src,
                                    const UINT* ss,
                                    D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept {
-  if (!tracked_descriptor_type(type))
+  if (!tracked_descriptor_type(type) || owned_depth != 0)
     return descriptor_copy.forward<CopyDescriptors>()(device, nd, dest, ds, ns, src, ss, type);
   track_descriptors(device, nd, dest, ds, ns, src, ss, type);
 }
@@ -3779,11 +3814,12 @@ HRESULT STDMETHODCALLTYPE list_create(ID3D12Device* device,
                                       void** out) noexcept {
   using F = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID,
                                         void**);
+  if (owned_depth != 0)
+    return create_list.forward<F>()(device, node, type, allocator, pso, iid, out);
   const hook_timing::Scope timing(hook_timing::device);
-  const bool observe = !owned_depth;
   const OwnedWork guard;
   const auto hr = hook_timing::forward(create_list.forward<F>(), device, node, type, allocator, pso, iid, out);
-  if (observe && SUCCEEDED(hr) && out && *out && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+  if (SUCCEEDED(hr) && out && *out && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
     ID3D12GraphicsCommandList* native{};
     if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&native)))) {
       observe_safely([&] {
@@ -3802,11 +3838,12 @@ HRESULT STDMETHODCALLTYPE list_create1(ID3D12Device4* device,
                                        REFIID iid,
                                        void** out) noexcept {
   using F = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device4*, UINT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_FLAGS, REFIID, void**);
+  if (owned_depth != 0)
+    return create_list1.forward<F>()(device, node, type, flags, iid, out);
   const hook_timing::Scope timing(hook_timing::device);
-  const bool observe = !owned_depth;
   const OwnedWork guard;
   const auto hr = hook_timing::forward(create_list1.forward<F>(), device, node, type, flags, iid, out);
-  if (observe && SUCCEEDED(hr) && out && *out && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+  if (SUCCEEDED(hr) && out && *out && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
     ID3D12GraphicsCommandList* native{};
     if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&native)))) {
       observe_safely([&] { ensure_list(native); });
@@ -3952,6 +3989,7 @@ HRESULT STDMETHODCALLTYPE reset(ID3D12GraphicsCommandList* native, ID3D12Command
     item->raw_has_dsv = false;
     item->targets = {};
     item->count = 0;
+    item->has_tracked_target = false;
     item->depth = DXGI_FORMAT_UNKNOWN;
     item->depth_known = true;
     item->ready = hr == S_OK && item->recording < UINT64_MAX;
@@ -4020,6 +4058,7 @@ struct ClearState {
     l.pfd_transition = false;
     l.targets = {};
     l.count = 0;
+    l.has_tracked_target = false;
     l.depth = DXGI_FORMAT_UNKNOWN;
     l.depth_known = true;
     l.graphics.reset(l.recording, l.ready);
@@ -4124,6 +4163,7 @@ struct Targets {
     l.pfd_transition = false;
     l.targets = {};
     l.count = 0;
+    l.has_tracked_target = false;
     l.depth = DXGI_FORMAT_UNKNOWN;
     l.depth_known = depth == nullptr;
     l.raw_om_known = false;
@@ -4187,8 +4227,11 @@ struct Targets {
       if (it != r.rtvs.end()) {
         l.targets[i] = it->second;
         l.targets[i].rtv = handle;
-        if (it->second.resource && r.routes.matches(it->second.resource->id, r.active_mask | r.calibration_mask))
-          relevant = true;
+        if (it->second.resource) {
+          l.has_tracked_target = true;
+          if (r.routes.matches(it->second.resource->id, r.active_mask | r.calibration_mask))
+            relevant = true;
+        }
       }
     }
     if (r.live_backfill.load(std::memory_order_relaxed)) {
@@ -4295,6 +4338,7 @@ struct Targets {
     l.native->OMSetRenderTargets(3, rtvs.data(), FALSE, nullptr);
     l.targets[0] = previous;
     l.targets[0].rtv = rtvs[0].ptr;
+    l.has_tracked_target = true;
     r.cloud_merge_redirects.fetch_add(1, std::memory_order_relaxed);
   }
 };
@@ -4315,6 +4359,7 @@ void pass_targets(void*,
     item->pfd_dirty = false;
     item->targets = {};
     item->count = 0;
+    item->has_tracked_target = false;
     item->depth_known = false;
     return;
   }
@@ -4474,7 +4519,6 @@ struct StateHook<Slot, void (STDMETHODCALLTYPE C::*)(Args...), Action> {
       forward(native, args...);
       return;
     }
-    const hook_timing::Scope timing(hook_timing::state);
     // Target bindings still feed aircraft autodetection, and ClearState must
     // clear those bindings. Other state can be omitted only because an epoch
     // mismatch forbids injection until a real, fully observed native Reset.
@@ -4488,10 +4532,11 @@ struct StateHook<Slot, void (STDMETHODCALLTYPE C::*)(Args...), Action> {
         if (r.diagnostics_enabled.load(std::memory_order_relaxed))
           r.idle_state_bypasses.fetch_add(1, std::memory_order_relaxed);
         const OwnedWork guard;
-        hook_timing::forward(forward, native, args...);
+        forward(native, args...);
         return;
       }
     }
+    const hook_timing::Scope timing(hook_timing::state);
     // A runtime implementation can re-enter a patched setter while forwarding
     // the caller's operation. Keep one guard across forwarding and observation,
     // just as Reset does, so only the outer call updates the tracked state.

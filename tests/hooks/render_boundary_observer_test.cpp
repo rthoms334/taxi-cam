@@ -1,13 +1,13 @@
-#include "../../src/graphics/native_device_identity.hpp"
 #include "../../src/hooks/render_boundary_observer.hpp"
 #include <array>
-#include <cstring>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#include "../../src/graphics/native_device_identity.hpp"
 
 namespace obs = taxi_camera::engine_hook::render_boundary;
 namespace {
@@ -15,9 +15,15 @@ std::atomic<unsigned> protect_calls{0};
 std::atomic<unsigned> query_calls{0}, rpm_calls{0};
 // ReShade unwrap QueryInterface calls reaching the fake list.
 std::atomic<unsigned> unwrap_queries{0};
+std::atomic<bool> quiet_mode{false};
 unsigned metadata_begins = 0, metadata_ends = 0, metadata_depth = 0, metadata_errors = 0;
-bool retire_metadata = false, retire_metadata_begin = false;
+bool retire_metadata = false, retire_metadata_begin = false, retire_metadata_enhanced = false, replace_metadata = false;
+std::uint64_t replace_metadata_generation = 0;
+ID3D12GraphicsCommandList* metadata_bystander = nullptr;
+std::uint64_t metadata_bystander_generation = 0;
 void metadata_begin(void*, ID3D12GraphicsCommandList* list, std::uint64_t generation) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (retire_metadata_begin)
     obs::unregister_list(list, generation);
   ++metadata_begins;
@@ -25,6 +31,8 @@ void metadata_begin(void*, ID3D12GraphicsCommandList* list, std::uint64_t genera
     ++metadata_errors;
 }
 void metadata_end(void*, ID3D12GraphicsCommandList*, std::uint64_t) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++metadata_ends;
   if (metadata_depth != 1)
     ++metadata_errors;
@@ -110,8 +118,7 @@ HRESULT STDMETHODCALLTYPE query(ID3D12GraphicsCommandList* list, REFIID iid, voi
   if (std::memcmp(&iid, &taxi_camera::UnwrappedObjectId, sizeof(GUID)) == 0)
     ++unwrap_queries;
   // ReShade's IID_UnwrappedObject returns the native command list and AddRefs.
-  if (unwrap_proxy && list == unwrap_proxy && unwrap_native &&
-      std::memcmp(&iid, &taxi_camera::UnwrappedObjectId, sizeof(GUID)) == 0) {
+  if (unwrap_proxy && list == unwrap_proxy && unwrap_native && std::memcmp(&iid, &taxi_camera::UnwrappedObjectId, sizeof(GUID)) == 0) {
     unwrap_native->AddRef();
     *result = unwrap_native;
     return S_OK;
@@ -130,6 +137,8 @@ D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE type(ID3D12GraphicsCommandList*) {
   return list_type;
 }
 void STDMETHODCALLTYPE original_draw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, UINT first, UINT first_instance) {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.draws;
   evidence.forwarded_list = list;
   evidence.draw_arguments = {count, instances, first, first_instance};
@@ -146,6 +155,8 @@ original_draw_indexed(ID3D12GraphicsCommandList* list, UINT count, UINT instance
   evidence.vertex_offset = offset;
 }
 void STDMETHODCALLTYPE original_legacy(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth)
     ++metadata_errors;
   ++evidence.legacy;
@@ -186,6 +197,8 @@ void STDMETHODCALLTYPE other_tool_barrier(ID3D12GraphicsCommandList* list, UINT 
     original_legacy(list, count, barriers);
 }
 void STDMETHODCALLTYPE original_enhanced(ID3D12GraphicsCommandList7* list, UINT count, const D3D12_BARRIER_GROUP* groups) {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth)
     ++metadata_errors;
   ++evidence.enhanced;
@@ -221,6 +234,8 @@ void STDMETHODCALLTYPE original_active_end(ID3D12GraphicsCommandList4* list) {
   original_end(list);
 }
 void STDMETHODCALLTYPE original_copy_resource(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source) {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.copy_resources;
   evidence.forwarded_list = list;
   evidence.copy_destination = destination;
@@ -236,6 +251,8 @@ void STDMETHODCALLTYPE original_copy_texture(ID3D12GraphicsCommandList* list,
                                              UINT z,
                                              const D3D12_TEXTURE_COPY_LOCATION* source,
                                              const D3D12_BOX* box) {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.copy_textures;
   evidence.forwarded_list = list;
   evidence.destination_location = destination;
@@ -248,6 +265,8 @@ void callback_legacy(void*,
                      ID3D12GraphicsCommandList* list,
                      std::uint64_t generation,
                      const D3D12_RESOURCE_TRANSITION_BARRIER& value) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth)
     ++metadata_errors;
   ++evidence.legacy_callbacks;
@@ -265,6 +284,8 @@ void callback_legacy(void*,
     obs::unregister_list(list, generation);
 }
 void callback_enhanced(void*, ID3D12GraphicsCommandList7* list, std::uint64_t generation, const D3D12_TEXTURE_BARRIER& value) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth)
     ++metadata_errors;
   ++evidence.enhanced_callbacks;
@@ -282,15 +303,28 @@ void callback_enhanced(void*, ID3D12GraphicsCommandList7* list, std::uint64_t ge
   if (evidence.retire)
     obs::unregister_list(list, generation);
 }
+extern const obs::Callbacks callbacks;
 void raw_legacy(void*,
                 ID3D12GraphicsCommandList* list,
                 std::uint64_t generation,
                 const D3D12_RESOURCE_BARRIER& barrier,
                 std::uint32_t flags) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth != 1)
     ++metadata_errors;
   if (retire_metadata)
     obs::unregister_list(list, generation);
+  if (replace_metadata) {
+    // register_list refuses re-entrant calls on the hook thread (`inside`), so
+    // perform the retire+reregister under a new generation on a helper thread.
+    std::thread([list, generation] {
+      obs::unregister_list(list, generation);
+      (void)obs::register_list(list, replace_metadata_generation, callbacks);
+    }).join();
+  }
+  if (metadata_bystander)
+    obs::invalidate_recording(metadata_bystander, metadata_bystander_generation);
   ++evidence.raw_legacy;
   evidence.raw_scope = flags;
   evidence.raw_type = barrier.Type;
@@ -301,9 +335,17 @@ void raw_legacy(void*,
   evidence.raw_before =
       barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.StateBefore : D3D12_RESOURCE_STATE_COMMON;
 }
-void raw_enhanced(void*, ID3D12GraphicsCommandList7*, std::uint64_t, const D3D12_TEXTURE_BARRIER&, std::uint32_t flags) noexcept {
+void raw_enhanced(void*,
+                  ID3D12GraphicsCommandList7* list,
+                  std::uint64_t generation,
+                  const D3D12_TEXTURE_BARRIER&,
+                  std::uint32_t flags) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   if (metadata_depth != 1)
     ++metadata_errors;
+  if (retire_metadata_enhanced)
+    obs::unregister_list(list, generation);
   ++evidence.raw_enhanced;
   evidence.raw_scope = flags;
 }
@@ -313,6 +355,8 @@ void after_resource(void*,
                     ID3D12Resource* destination,
                     ID3D12Resource* source,
                     bool allowed) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.after_resources;
   evidence.callback_generation = generation;
   evidence.copy_allowed = allowed;
@@ -330,6 +374,8 @@ void after_texture(void*,
                    const D3D12_TEXTURE_COPY_LOCATION* source,
                    const D3D12_BOX* box,
                    bool allowed) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.after_textures;
   evidence.callback_generation = generation;
   evidence.copy_allowed = allowed;
@@ -338,6 +384,8 @@ void after_texture(void*,
     list->CopyTextureRegion(destination, x, y, z, source, box);
 }
 void after_draw(void*, ID3D12GraphicsCommandList* list, std::uint64_t generation, bool allowed) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.after_draws;
   evidence.draw_allowed = allowed;
   evidence.draw_originals_seen = evidence.draws + evidence.indexed_draws;
@@ -346,6 +394,8 @@ void after_draw(void*, ID3D12GraphicsCommandList* list, std::uint64_t generation
     list->DrawInstanced(3, 1, 0, 0);
 }
 void invalidated(void*, ID3D12GraphicsCommandList* list, std::uint64_t generation, std::uint32_t reasons) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   ++evidence.invalidations;
   evidence.invalid_reasons = reasons;
   evidence.invalid_begins_seen = evidence.begins;
@@ -373,6 +423,8 @@ void pass_began(void*,
   evidence.pass_list = list;
 }
 void enhanced_call(void*, ID3D12GraphicsCommandList* list, std::uint64_t generation) noexcept {
+  if (quiet_mode.load(std::memory_order_relaxed))
+    return;
   (void)obs::recording_allows_injection(list, generation);
   ++evidence.enhanced_notifications;
   evidence.enhanced_originals_seen = evidence.enhanced;
@@ -1436,6 +1488,62 @@ int main() {
     require(evidence.raw_legacy == begin_retire_raw && metadata_begins == begin_retire_scopes + 1 && metadata_begins == metadata_ends,
             "Begin-side identity retirement escaped RAII or delivered stale metadata");
     require(obs::register_list(list, 3, callbacks).ready, "Begin-retired generation cannot re-register");
+    {
+      // Mid-batch generation replacement in observe_legacy advances shard.changes
+      // and must stop delivering stale-generation callbacks.
+      const auto replace_raw = evidence.raw_legacy, replace_scopes = metadata_begins;
+      replace_metadata = true;
+      replace_metadata_generation = 4;
+      list->ResourceBarrier(static_cast<UINT>(retire_batch.size()), retire_batch.data());
+      replace_metadata = false;
+      require(metadata_begins == replace_scopes + 1 && metadata_begins == metadata_ends && !metadata_depth &&
+                  evidence.raw_legacy == replace_raw + 1,
+              "Mid-batch generation replacement did not stop observe_legacy");
+      // Mid-batch invalidation of a different list in the same shard forces the
+      // fallback check (shard.changes moved) while still delivering every barrier for `list`.
+      auto shard_index = [](const void* ptr) {
+        return static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(ptr) >> 4) * 0x9e3779b97f4a7c15ull) >> 58) & 63u;
+      };
+      std::vector<Fake> candidates(512, Fake{table.data()});
+      ID3D12GraphicsCommandList* bystander_list = nullptr;
+      const auto target_shard = shard_index(list);
+      for (auto& candidate : candidates) {
+        if (&candidate != &object && shard_index(&candidate) == target_shard) {
+          bystander_list = reinterpret_cast<ID3D12GraphicsCommandList*>(&candidate);
+          break;
+        }
+      }
+      require(bystander_list != nullptr, "Could not find a bystander list in the same shard");
+      require(obs::register_list(bystander_list, 10, callbacks).ready, "Bystander registration failed");
+      metadata_bystander = bystander_list;
+      metadata_bystander_generation = 10;
+      const auto bystander_raw = evidence.raw_legacy;
+      list->ResourceBarrier(static_cast<UINT>(retire_batch.size()), retire_batch.data());
+      metadata_bystander = nullptr;
+      obs::unregister_list(bystander_list, 10);
+      require(evidence.raw_legacy == bystander_raw + retire_batch.size(),
+              "Mid-batch shard change truncated observe_legacy for an unrelated live list");
+      // Restore generation 3 for the remaining assertions after testing generation 4.
+      obs::unregister_list(list, 4);
+      require(obs::register_list(list, 3, callbacks).ready, "Generation-replaced list cannot restore generation 3");
+      // Mid-batch retirement in observe_enhanced must stop both within a single
+      // group and across subsequent texture groups.
+      std::array<D3D12_TEXTURE_BARRIER, 2> enh_barriers{texture, texture};
+      std::array<D3D12_BARRIER_GROUP, 2> enh_groups{};
+      for (auto& g : enh_groups) {
+        g.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        g.NumBarriers = static_cast<UINT>(enh_barriers.size());
+        g.pTextureBarriers = enh_barriers.data();
+      }
+      const auto enh_raw_before = evidence.raw_enhanced, enh_scopes_before = metadata_begins;
+      retire_metadata_enhanced = true;
+      extended->Barrier(static_cast<UINT>(enh_groups.size()), enh_groups.data());
+      retire_metadata_enhanced = false;
+      require(metadata_begins == enh_scopes_before + 1 && metadata_begins == metadata_ends && !metadata_depth &&
+                  evidence.raw_enhanced == enh_raw_before + 1,
+              "Mid-batch retirement failed to stop observe_enhanced across groups");
+      require(obs::register_list(list, 3, callbacks).ready, "Enhanced-retired generation cannot re-register");
+    }
     require(metadata_begins == metadata_ends && !metadata_depth && !metadata_errors,
             "Legacy/enhanced metadata escaped balanced unlocked batch scopes");
     {
@@ -1517,6 +1625,78 @@ int main() {
                 counters.batch_refusals > 0 && counters.pass_refusals > 0 && counters.metadata_truncated_calls >= 3 &&
                 counters.copy_resource_calls == evidence.after_resources && counters.copy_texture_calls == evidence.after_textures,
             "Diagnostic counters inconsistent");
+    {
+      // Exercise 64-shard lookups across 256 distinct lists.
+      std::vector<Fake> shard_lists(256, Fake{table.data()});
+      const auto shard_callbacks_before = evidence.legacy_callbacks;
+      for (std::size_t i = 0; i < shard_lists.size(); ++i) {
+        auto* item = reinterpret_cast<ID3D12GraphicsCommandList*>(&shard_lists[i]);
+        const auto gen = static_cast<std::uint64_t>(100 + i);
+        require(obs::register_list(item, gen, callbacks).ready, "64-shard list registration failed");
+        obs::successful_reset(item, gen);
+        item->DrawInstanced(3, 1, 0, 0);
+        item->ResourceBarrier(1, &transition);
+      }
+      require(evidence.legacy_callbacks == shard_callbacks_before + shard_lists.size(), "64-shard lookup lost a registered list callback");
+      for (std::size_t i = 0; i < shard_lists.size(); ++i)
+        obs::unregister_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&shard_lists[i]), static_cast<std::uint64_t>(100 + i));
+    }
+    {
+      // Multi-threaded striped counters (>32 threads forces stripe wrap-around
+      // and concurrent RMW on shared stripes) must sum exactly in statistics().
+      constexpr std::size_t thread_count = 40;
+      constexpr std::size_t iterations = 25;
+      std::vector<Fake> worker_lists(thread_count, Fake{table.data()});
+      for (std::size_t i = 0; i < thread_count; ++i) {
+        auto* item = reinterpret_cast<ID3D12GraphicsCommandList*>(&worker_lists[i]);
+        require(obs::register_list(item, static_cast<std::uint64_t>(1000 + i), callbacks).ready,
+                "Striped-counter list registration failed");
+      }
+      const auto before = obs::statistics();
+      std::atomic<bool> go{false};
+      std::atomic<std::size_t> ready_count{0};
+      quiet_mode.store(true, std::memory_order_release);
+      std::vector<std::thread> workers;
+      workers.reserve(thread_count);
+      for (std::size_t i = 0; i < thread_count; ++i) {
+        workers.emplace_back([&, i] {
+          auto* item = reinterpret_cast<ID3D12GraphicsCommandList*>(&worker_lists[i]);
+          auto* ext = reinterpret_cast<ID3D12GraphicsCommandList7*>(item);
+          const auto gen = static_cast<std::uint64_t>(1000 + i);
+          ready_count.fetch_add(1, std::memory_order_release);
+          while (!go.load(std::memory_order_acquire))
+            YieldProcessor();
+          for (std::size_t n = 0; n < iterations; ++n) {
+            obs::successful_reset(item, gen);
+            item->ResourceBarrier(1, &transition);  // pass_refusal (+1), legacy_call (+1)
+            item->DrawInstanced(3, 1, 0, 0);
+            item->ResourceBarrier(1, &transition);  // legacy_candidate (+1), legacy_call (+1)
+            item->ResourceBarrier(0, nullptr);      // batch_refusal (+1), legacy_call (+1)
+            ext->Barrier(1, &group);                // enhanced_candidate (+1), enhanced_call (+1)
+            item->CopyResource(other_resource, resource);
+            item->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+          }
+        });
+      }
+      while (ready_count.load(std::memory_order_acquire) != thread_count)
+        YieldProcessor();
+      go.store(true, std::memory_order_release);
+      for (auto& worker : workers)
+        worker.join();
+      quiet_mode.store(false, std::memory_order_release);
+      const auto after = obs::statistics();
+      const auto expected = static_cast<std::uint64_t>(thread_count * iterations);
+      require(after.legacy_calls - before.legacy_calls == expected * 3, "Striped legacy_calls total mismatch");
+      require(after.enhanced_calls - before.enhanced_calls == expected, "Striped enhanced_calls total mismatch");
+      require(after.legacy_candidates - before.legacy_candidates == expected, "Striped legacy_candidates total mismatch");
+      require(after.enhanced_candidates - before.enhanced_candidates == expected, "Striped enhanced_candidates total mismatch");
+      require(after.pass_refusals - before.pass_refusals == expected, "Striped pass_refusals total mismatch");
+      require(after.batch_refusals - before.batch_refusals == expected, "Striped batch_refusals total mismatch");
+      require(after.copy_resource_calls - before.copy_resource_calls == expected, "Striped copy_resource_calls total mismatch");
+      require(after.copy_texture_calls - before.copy_texture_calls == expected, "Striped copy_texture_calls total mismatch");
+      for (std::size_t i = 0; i < thread_count; ++i)
+        obs::unregister_list(reinterpret_cast<ID3D12GraphicsCommandList*>(&worker_lists[i]), static_cast<std::uint64_t>(1000 + i));
+    }
     fail_protect_call = protect_calls + 2;
     result = obs::remove();
     require(!result.protection_restored && !obs::operational(), "Removal restore failure lost");

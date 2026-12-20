@@ -178,22 +178,22 @@ bool valid_insertions(const std::array<Insertion, kMaximumInsertions>& insertion
 
 void STDMETHODCALLTYPE submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
   const auto forward = original.load(std::memory_order_acquire);
-  const hook_timing::Scope timing(hook_timing::execute);
   // Published before the slot exchange and immutable after a successful install.
   // A valid call through this wrapper always has an original to forward to.
+  if (inside_wrapper) {
+    nested_submission = true;
+    forward(queue, count, lists);
+    return;
+  }
+  const hook_timing::Scope timing(hook_timing::execute);
   auto* entry = find_queue(queue);
-  if (!entry && !inside_wrapper && !discovering_queue) {
+  if (!entry && !discovering_queue) {
     if (const auto discover = discover_queue.load(std::memory_order_acquire)) {
       discovering_queue = queue;
       discover(queue);
       discovering_queue = nullptr;
       entry = find_queue(queue);
     }
-  }
-  if (inside_wrapper) {
-    nested_submission = true;
-    hook_timing::forward(forward, queue, count, lists);
-    return;
   }
   if (entry)
     entry->calls.fetch_add(1, std::memory_order_relaxed);

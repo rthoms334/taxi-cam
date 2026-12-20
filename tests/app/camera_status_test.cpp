@@ -1,4 +1,6 @@
 #include "../../src/bridge/camera_status.hpp"
+#include "../../src/shared/scene_demand.hpp"
+#include "../../src/shared/status_log_policy.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -72,5 +74,81 @@ int main() {
   manager.profile_transition_token = 16;
   require(camera_manager_transition(14, manager, true), "The camera manager's own reset after a resume was not followed");
   require(!camera_manager_transition(14, manager, false), "A flight change left its own transition path");
+  // Status log trigger and idle backoff policy.
+  using standalone::status_log_changed;
+  using standalone::status_log_interval_ms;
+  using standalone::StatusLogState;
+  constexpr StatusLogState base{true, true, false, 3u, 11u, 22u, 33u, 4u, true, 5u};
+  static_assert(status_log_changed(false, base, base), "First status line always logs");
+  static_assert(!status_log_changed(true, base, base), "Unchanged state does not log immediately");
+  static_assert(status_log_interval_ms(0, 0, false, true) == 30000, "Warm-parked idle backs off to 30 s");
+  static_assert(status_log_interval_ms(0, 0, false, false) == 5000, "Active prewarm stays at 5 s");
+  static_assert(status_log_interval_ms(1, 0, false, false) == 5000, "Active taxi camera stays at 5 s");
+  static_assert(status_log_interval_ms(1, 0, false, true) == 5000, "Taxi camera mask keeps 5 s cadence");
+  static_assert(status_log_interval_ms(0, 2, false, false) == 5000, "Live door camera stays at 5 s");
+  static_assert(status_log_interval_ms(0, 2, false, true) == 5000, "Displayed door snapshot stays at 5 s");
+  static_assert(status_log_interval_ms(0, 0, true, false) == 5000, "Test scene stays at 5 s");
+  static_assert(status_log_interval_ms(0, 0, true, true) == 5000, "Test scene mask keeps 5 s cadence");
+  // effective_rate oscillation alone is ignored by the immediate log trigger.
+  {
+    auto snapshot_state = [&](unsigned /*effective_rate*/) { return base; };
+    require(status_log_changed(false, snapshot_state(12), snapshot_state(12)), "Initial status line logs");
+    require(!status_log_changed(true, snapshot_state(13), snapshot_state(12)), "effective_rate +1 Hz alone does not log immediately");
+    require(!status_log_changed(true, snapshot_state(12), snapshot_state(13)), "effective_rate -1 Hz alone does not log immediately");
+  }
+  // Every real state transition triggers an immediate status line.
+  {
+    auto next = base;
+    next.connected = !base.connected;
+    require(status_log_changed(true, next, base), "connected change logs immediately");
+    next = base;
+    next.requested = !base.requested;
+    require(status_log_changed(true, next, base), "requested change logs immediately");
+    next = base;
+    next.degraded = !base.degraded;
+    require(status_log_changed(true, next, base), "degraded change logs immediately");
+    next = base;
+    next.taxi_mask = 1u;
+    require(status_log_changed(true, next, base), "taxi_mask change logs immediately");
+    next = base;
+    next.left_id = 111u;
+    require(status_log_changed(true, next, base), "left_id change logs immediately");
+    next = base;
+    next.right_id = 222u;
+    require(status_log_changed(true, next, base), "right_id change logs immediately");
+    next = base;
+    next.lower_id = 333u;
+    require(status_log_changed(true, next, base), "lower_id change logs immediately");
+    next = base;
+    next.stop_sequence = 5u;
+    require(status_log_changed(true, next, base), "stop_sequence change logs immediately");
+    next = base;
+    next.output = !base.output;
+    require(status_log_changed(true, next, base), "output change logs immediately");
+    next = base;
+    next.view_wait_count = 6u;
+    require(status_log_changed(true, next, base), "view_wait_count change logs immediately");
+  }
+  // Verify idle/active interval directly against scene_demand outputs.
+  {
+    const auto idle_warm = standalone::scene_demand(0, false, 3, true, false, false);
+    require(idle_warm.suspend && status_log_interval_ms(0, 0, false, idle_warm.suspend) == 30000,
+            "Warm-parked idle with scene_requested=true uses 30 s interval");
+    const auto active_prewarm = standalone::scene_demand(0, false, 3, true, false, true);
+    require(!active_prewarm.suspend && status_log_interval_ms(0, 0, false, active_prewarm.suspend) == 5000,
+            "Active prewarm with scene_demand uses 5 s interval");
+    const auto failed_prewarm = standalone::scene_demand(0, false, 3, true, true, true);
+    require(failed_prewarm.suspend && status_log_interval_ms(0, 0, false, failed_prewarm.suspend) == 30000,
+            "Failed prewarm backs off to 30 s interval");
+    const auto active_camera = standalone::scene_demand(1, false, 3, true, false, false);
+    require(!active_camera.suspend && status_log_interval_ms(1, 0, false, active_camera.suspend) == 5000,
+            "Active camera with scene_demand uses 5 s interval");
+    const auto active_door = standalone::scene_demand(2, false, 3, true, false, false);
+    require(!active_door.suspend && status_log_interval_ms(0, 2, false, active_door.suspend) == 5000,
+            "Active door camera with scene_demand uses 5 s interval");
+    const auto active_test = standalone::scene_demand(0, true, 3, true, false, false);
+    require(!active_test.suspend && status_log_interval_ms(0, 0, true, active_test.suspend) == 5000,
+            "Active test scene with scene_demand uses 5 s interval");
+  }
   std::printf("Camera status: PASS %u checks\n", checks);
 }
