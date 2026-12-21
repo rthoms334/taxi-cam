@@ -10,7 +10,7 @@
         },
         {
           "title": "Lower CPU impact in flight",
-          "text": "Taxi Cam now uses much less CPU time while MSFS is running. In MSFS 2024 flight testing, background overhead fell by about 50% with cameras off (1.6 ms to 0.8 ms per frame) and around 30% with cameras on (4.3 ms to 3.0 ms), brief camera-update pauses dropped from ~5 ms to under 0.1 ms, and idle log files stay quieter on long flights."
+          "text": "Taxi Cam now uses roughly a third less CPU time while cameras are showing, cuts background graphics coordination by over 90%, trims typical frame-wait pauses by around 70%, stays lighter between uses, and keeps diagnostic logs quieter on long flights."
         }
       ],
       "fixes": [
