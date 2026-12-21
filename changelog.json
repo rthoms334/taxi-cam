@@ -9,7 +9,7 @@
           "text": "When you load a new variant of an aircraft you already set up, Taxi Cam no longer creates a default setup automatically from the shared folder layout. Instead it offers to copy your displays, cameras and guides from the closest saved variant in one click, or let you set it up yourself."
         },
         {
-          "title": "Lower CPU impact in flight",
+          "title": "Lower CPU impact",
           "text": "Taxi Cam now uses roughly a third less CPU time while cameras are showing, cuts background graphics coordination by over 90%, trims typical frame-wait pauses by around 70%, stays lighter between uses, and keeps diagnostic logs quieter on long flights."
         }
       ],
