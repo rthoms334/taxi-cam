@@ -290,7 +290,8 @@ class SceneCaptureManager {
   void invalidate_source_recording(ID3D12GraphicsCommandList*,
                                    std::uint64_t object_generation,
                                    bool affects_all_sources = false,
-                                   std::uint32_t reasons = 0) noexcept;
+                                   std::uint32_t reasons = 0,
+                                   std::uint32_t slot = NoListSlot) noexcept;
   // Known render-pass/indirect targets affect only their exact resource keys.
   // Missing/truncated target metadata retains the conservative global guard.
   void invalidate_source_targets(ID3D12GraphicsCommandList*,
@@ -579,6 +580,14 @@ class SceneCaptureManager {
   // Reset takes the lock.
   void forget_clean(const List&) noexcept;
   void touch_sources(List&) noexcept;
+  struct PublishedBatchStatus {
+    bool all_known = false;
+    bool all_unrelated = false;
+  };
+  static std::size_t published_hint_index(const void* native) noexcept;
+  PublishedBatchStatus batch_published_status(UINT count, ID3D12CommandList* const* native_lists) const noexcept;
+  void set_published_hint(ID3D12GraphicsCommandList* native, std::size_t slot) noexcept;
+  void clear_published_hint(ID3D12GraphicsCommandList* native, std::size_t slot) noexcept;
   std::uint32_t queue_devices(ID3D12CommandQueue*) const noexcept;
   UnobservedBatch classify_unobserved(ID3D12CommandQueue*,
                                       UINT,
@@ -661,6 +670,11 @@ class SceneCaptureManager {
   std::array<Device, MaximumDevices> devices_{};
   std::array<List, MaximumLists> lists_{};
   std::array<PublishedList, MaximumLists> published_lists_{};
+  static constexpr std::size_t PublishedHintCapacity = 8192;
+  static constexpr std::size_t PublishedHintProbes = 8;
+  std::array<std::atomic<std::uint16_t>, PublishedHintCapacity> published_slot_hints_{};
+  alignas(64) std::atomic<std::uint64_t> ignored_source_recordings_fast_{};
+  std::atomic<std::uint32_t> last_fast_invalidation_reasons_{};
   // Reset paths, one set per hook_timing thread slot so that Reset threads
   // never write a shared line: lock-free Resets, locked ones, and the locked
   // ones whose bounded wait expired.

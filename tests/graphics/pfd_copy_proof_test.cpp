@@ -138,6 +138,23 @@ void identity_and_capacity() {
   p.after_draw(a);
   require(p.mode(a) == Mode::legacy_rt, "Invalid keys consumed capacity");
 }
+void empty_reset() {
+  PfdCopyProof p;
+  p.reset(true);
+  p.reset(true);  // Already-empty reset stays clean and usable.
+  blocked(p);
+  p.observe_transition(a, Mode::legacy_rt);
+  p.after_draw(a);
+  require(p.mode(a) == Mode::legacy_rt, "Empty reset prevented later promotion");
+  p.reset(true);
+  blocked(p);
+  p.after_draw(a);
+  blocked(p);
+  p.reset(true);
+  p.observe_transition(b, Mode::enhanced_rt);
+  p.after_draw(b);
+  require(p.mode(b) == Mode::enhanced_rt, "Post-clear reset prevented later promotion");
+}
 }  // namespace
 int main() {
   try {
@@ -146,6 +163,7 @@ int main() {
     identity_and_capacity();
     clear_state();
     selection_changes();
+    empty_reset();
     std::printf("{\"passed\":true,\"checks\":%u}\n", checks);
     return 0;
   } catch (const std::exception& e) {

@@ -252,6 +252,7 @@ void SceneCaptureManager::retire_native_list(List& item, bool destroy) noexcept 
   if (destroy) {
     publish_list(item, index);
     published_lists_[index].native.store(nullptr, std::memory_order_release);
+    clear_published_hint(item.native, index);
     list_indices_.erase(item.native);
     item.native = nullptr;
     return;
@@ -561,6 +562,7 @@ bool SceneCaptureManager::register_list(ID3D12GraphicsCommandList* native,
     lists_[index].awaiting_native_reset = !observed;
     list_indices_.emplace(native, index);
     publish_list(lists_[index]);
+    set_published_hint(native, index);
     return true;
   }
   return false;
@@ -598,6 +600,69 @@ void SceneCaptureManager::touch_sources(List& item) noexcept {
     item.source_touched = true;
     publish_list(item);
   }
+}
+std::size_t SceneCaptureManager::published_hint_index(const void* native) noexcept {
+  return static_cast<std::size_t>(((reinterpret_cast<std::uintptr_t>(native) >> 4) * 0x9e3779b97f4a7c15ull) >> (64 - 13));
+}
+void SceneCaptureManager::set_published_hint(ID3D12GraphicsCommandList* native, std::size_t slot) noexcept {
+  if (!native || slot >= published_lists_.size())
+    return;
+  const auto encoded = static_cast<std::uint16_t>(slot + 1);
+  const auto start = published_hint_index(native);
+  for (std::size_t probe = 0; probe < PublishedHintProbes; ++probe) {
+    auto& cell = published_slot_hints_[(start + probe) & (PublishedHintCapacity - 1)];
+    const auto existing = cell.load(std::memory_order_relaxed);
+    if (!existing || existing == encoded || !published_lists_[existing - 1].native.load(std::memory_order_relaxed)) {
+      cell.store(encoded, std::memory_order_release);
+      return;
+    }
+  }
+}
+void SceneCaptureManager::clear_published_hint(ID3D12GraphicsCommandList* native, std::size_t slot) noexcept {
+  if (!native || slot >= published_lists_.size())
+    return;
+  const auto encoded = static_cast<std::uint16_t>(slot + 1);
+  const auto start = published_hint_index(native);
+  for (std::size_t probe = 0; probe < PublishedHintProbes; ++probe) {
+    auto& cell = published_slot_hints_[(start + probe) & (PublishedHintCapacity - 1)];
+    if (cell.load(std::memory_order_relaxed) == encoded) {
+      cell.store(0, std::memory_order_release);
+      return;
+    }
+  }
+}
+SceneCaptureManager::PublishedBatchStatus SceneCaptureManager::batch_published_status(UINT count, ID3D12CommandList* const* native_lists)
+    const noexcept {
+  PublishedBatchStatus status{true, true};
+  for (UINT index = 0; index < count; ++index) {
+    auto* native = static_cast<ID3D12GraphicsCommandList*>(native_lists[index]);
+    if (!native)
+      return {};
+    bool found = false;
+    const auto start = published_hint_index(native);
+    for (std::size_t probe = 0; probe < PublishedHintProbes; ++probe) {
+      const auto hint = published_slot_hints_[(start + probe) & (PublishedHintCapacity - 1)].load(std::memory_order_acquire);
+      if (!hint || hint > published_lists_.size())
+        continue;
+      const auto& published = published_lists_[hint - 1];
+      if (published.native.load(std::memory_order_acquire) != native)
+        continue;
+      const auto rev1 = published.revision.load(std::memory_order_acquire);
+      if (rev1 & 1u)
+        return {};
+      const auto word = published.effects.load(std::memory_order_acquire);
+      const auto rev2 = published.revision.load(std::memory_order_acquire);
+      if (rev1 != rev2 || published.native.load(std::memory_order_acquire) != native)
+        return {};
+      found = true;
+      if ((word & (ExhaustedRecording | ConsumerEffect | SourceEffect | UnobservedEffect | 0xffffu)) != 0)
+        status.all_unrelated = false;
+      break;
+    }
+    if (!found)
+      return {};
+  }
+  return status;
 }
 std::uint32_t SceneCaptureManager::queue_devices(ID3D12CommandQueue* queue) const noexcept {
   std::uint32_t present = 0;
@@ -1152,12 +1217,36 @@ void SceneCaptureManager::apply_source_draw(List& item, source_state::Key key, b
     ++stats_.source_draws;
   }
 }
+namespace {
+constexpr bool is_limited_invalidation(std::uint32_t reasons) noexcept {
+  using namespace engine_hook::render_boundary;
+  constexpr std::uint32_t limited_reasons =
+      static_cast<std::uint32_t>(InvalidationPassBegin) | static_cast<std::uint32_t>(InvalidationPassState) |
+      static_cast<std::uint32_t>(InvalidationSplitBarrier) | static_cast<std::uint32_t>(InvalidationAliasOrDiscard) |
+      static_cast<std::uint32_t>(InvalidationUnobservedWork);
+  return (reasons & (static_cast<std::uint32_t>(InvalidationPassBegin) | static_cast<std::uint32_t>(InvalidationPassState) |
+                     InvalidationUnobservedWork)) != 0 &&
+         (reasons & ~limited_reasons) == 0;
+}
+}  // namespace
 void SceneCaptureManager::invalidate_source_recording(ID3D12GraphicsCommandList* native,
                                                       std::uint64_t generation,
                                                       bool global,
-                                                      std::uint32_t reasons) noexcept {
+                                                      std::uint32_t reasons,
+                                                      std::uint32_t slot) noexcept {
   if (source_stage.owner == this && source_stage.list == native)
     source_stage = {};
+  if (is_limited_invalidation(reasons) && slot < MaximumLists && generation && deferred_work_.idle() &&
+      !deferred_recordings_.load(std::memory_order_acquire) && !deferred_uncertain_.load(std::memory_order_acquire) &&
+      !deferred_sources_.load(std::memory_order_acquire) && draw_repeat.owner != this) {
+    const auto& published = published_lists_[slot];
+    if (published.clean.load(std::memory_order_acquire) == generation && published.native.load(std::memory_order_acquire) == native) {
+      ignored_source_recordings_fast_.fetch_add(1, std::memory_order_relaxed);
+      last_fast_invalidation_reasons_.store(reasons, std::memory_order_relaxed);
+      contended_call = false;
+      return;
+    }
+  }
   std::unique_lock<ManagerMutex> lock;
   if (!evidence_lock(lock, wait_budget::recording_us, contended_evidence_)) {
     DeferredWork work;
@@ -1183,14 +1272,7 @@ void SceneCaptureManager::apply_recording_report(List& item, bool global, std::u
   // that did name a published source loses only that source's RT evidence;
   // unknown state is never stored as a render target. Barrier, alias, reset
   // and observer-disabled reports still discard the recording.
-  using namespace engine_hook::render_boundary;
-  constexpr std::uint32_t limited_reasons =
-      static_cast<std::uint32_t>(InvalidationPassBegin) | static_cast<std::uint32_t>(InvalidationPassState) |
-      static_cast<std::uint32_t>(InvalidationSplitBarrier) | static_cast<std::uint32_t>(InvalidationAliasOrDiscard) |
-      static_cast<std::uint32_t>(InvalidationUnobservedWork);
-  const bool limited = (reasons & (static_cast<std::uint32_t>(InvalidationPassBegin) | static_cast<std::uint32_t>(InvalidationPassState) |
-                                   InvalidationUnobservedWork)) != 0 &&
-                       (reasons & ~limited_reasons) == 0;
+  const bool limited = is_limited_invalidation(reasons);
   if (limited) {
     const auto& recording = item.source_effects;
     // A truncated count is not evidence that the published sources were absent.
@@ -1785,6 +1867,7 @@ bool SceneCaptureManager::prepare_tail(Packet& packet, Device& owner) noexcept {
 // skips it as waiting_for_publication.
 static_assert(SceneCaptureManager::TailFeeds >= native_camera::kMaxCameraFeeds);
 void SceneCaptureManager::record_queue_tail(Transaction& pending, TailBatch& tails) noexcept {
+  const engine_hook::render_boundary::ScopedBypass boundary_bypass;
   auto& owner = *pending.device;
   if (!owner.active || owner.failed || !owner.session_active || pending.session_generation != owner.session_generation)
     return;
@@ -2038,7 +2121,13 @@ std::uint64_t SceneCaptureManager::before_submission(ID3D12CommandQueue* queue,
   };
   // Discovery skipped (mutex_ busy) lets an unrelated batch bypass, but only
   // once the planner has shown it carries no current display copy (below).
-  const bool observed = observe_unknown_lists(queue, count, native_lists);
+  const auto queues_clean = [&]() noexcept {
+    return deferred_work_.idle() && !deferred_recordings_.load(std::memory_order_acquire) &&
+           !deferred_uncertain_.load(std::memory_order_acquire) && !deferred_sources_.load(std::memory_order_acquire) &&
+           draw_repeat.owner != this;
+  };
+  const auto published = queues_clean() ? batch_published_status(count, native_lists) : PublishedBatchStatus{};
+  const bool observed = published.all_known ? true : observe_unknown_lists(queue, count, native_lists);
   DisplaySubmissionPlan display_plan;
   if (display_planner_)
     display_planner_(display_planner_context_, queue, count, native_lists, display_plan);
@@ -2058,6 +2147,8 @@ std::uint64_t SceneCaptureManager::before_submission(ID3D12CommandQueue* queue,
     display_plan.ended = reason;
     return std::uint64_t{0};
   };
+  if (published.all_unrelated && !display_work && queues_clean())
+    return end_plan(DropSource::stale);
   if (!observed && bypass_without_display())
     return end_plan(DropSource::stale);
   const auto ordered_lock = [&](auto& mutex, auto& lock) noexcept {
@@ -2233,6 +2324,7 @@ std::uint64_t SceneCaptureManager::before_submission(ID3D12CommandQueue* queue,
                                ? DropSource::stale
                                : DropSource::unknown_lists;
     if (record_display) {
+      const engine_hook::render_boundary::ScopedBypass boundary_bypass;
       std::array<bool, engine_hook::queue_submit::kMaximumInsertions> recorded_items{};
       for (UINT i = 0; i < display_plan.count; ++i) {
         auto& planned = display_plan.items[i];
@@ -2563,6 +2655,10 @@ SceneCaptureManager::Statistics SceneCaptureManager::statistics() const noexcept
   result.cross_queue_escapes = cross_queue_escapes_.load(std::memory_order_relaxed);
   result.cross_queue_waits = cross_queue_waits_.load(std::memory_order_relaxed);
   result.deferred_evidence = deferred_evidence_count_.load(std::memory_order_relaxed);
+  result.ignored_source_recordings += ignored_source_recordings_fast_.load(std::memory_order_relaxed);
+  if (const auto fast_reasons = last_fast_invalidation_reasons_.load(std::memory_order_relaxed);
+      fast_reasons && !result.last_invalidation_reasons)
+    result.last_invalidation_reasons = fast_reasons;
   for (const auto& counts : reset_counts_)
     result.fast_resets += counts.fast.load(std::memory_order_relaxed);
   result.resets += result.fast_resets;

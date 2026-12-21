@@ -360,6 +360,7 @@ bool init_queue(std::uint64_t key, ID3D12CommandQueue* queue, engine_hook::queue
 }
 bool prepare(std::uint64_t key) {
   const standalone::OwnedWork owned_work_guard;
+  const engine_hook::render_boundary::ScopedBypass boundary_bypass;
   // Failed and initialized are sticky and need no shaders, so return their
   // answer at once. The caches keep only successes: a failed device otherwise
   // ran every missing D3DCompile again on each start attempt. A busy mutex
@@ -732,6 +733,7 @@ bool service_door(Device& item) {
 }  // namespace
 void service() {
   const standalone::OwnedWork owned_work_guard;
+  const engine_hook::render_boundary::ScopedBypass boundary_bypass;
   manager().service_display_submissions();
   const std::lock_guard lock(runtime().mutex);
   std::array<SceneCaptureManager::Frame, SceneCaptureManager::MaximumPackets> incoming{};
